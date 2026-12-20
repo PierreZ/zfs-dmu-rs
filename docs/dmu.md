@@ -550,6 +550,13 @@ bindings).
 - **Object numbers are reused.** After `free_object`, a later allocation can
   return the same number. Keep references in ZAPs consistent within the same
   transaction, as the `kv` and `tree` examples do.
+- **`OTHER` objsets are leaves.** Only ZPL filesystems can have child
+  datasets: `create_objset("a/b")` under an `OTHER` objset fails with
+  `ZFS_ERR_WRONG_PARENT`. Snapshots and clones work.
+- **Type-check before you hold.** `dmu_tx_hold_zap` on an object that is not
+  a ZAP is a `VERIFY` failure in libzpool, and so is a write to an object
+  freed earlier in the same transaction. The Rust API checks both: holds
+  look the object up first, and `Tx` remembers what it freed.
 - **`objects()` reads synced state.** Objects allocated in a txg that has not
   synced may be missing from the iteration.
 
