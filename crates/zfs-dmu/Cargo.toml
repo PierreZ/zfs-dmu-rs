@@ -4,6 +4,7 @@ version = "0.2.0"
 description = "Safe Rust API to manipulate the ZFS DMU (objects, transactions, ZAPs) in userspace through libzpool"
 keywords = ["zfs", "dmu", "storage", "object-store"]
 categories = ["api-bindings", "filesystem", "database-implementations"]
+publish = false
 readme = "../../README.md"
 authors.workspace = true
 edition.workspace = true

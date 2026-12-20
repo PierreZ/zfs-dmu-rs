@@ -88,7 +88,10 @@ impl ObjectType {
         if legacy_ok || self.is_new_style() {
             Ok(())
         } else {
-            Err(crate::Error::invalid(op, format!("invalid object type {:?}", self)))
+            Err(crate::Error::invalid(
+                op,
+                format!("invalid object type {:?}", self),
+            ))
         }
     }
 }

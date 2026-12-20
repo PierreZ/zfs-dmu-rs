@@ -74,7 +74,9 @@ impl Iterator for ZapEntries<'_> {
         }
         let entry = unsafe {
             let a = &*self.attr;
-            let name = CStr::from_ptr(a.za_name.as_ptr()).to_string_lossy().into_owned();
+            let name = CStr::from_ptr(a.za_name.as_ptr())
+                .to_string_lossy()
+                .into_owned();
             ZapEntry {
                 name,
                 value: ZapValueInfo {

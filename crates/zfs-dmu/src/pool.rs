@@ -89,10 +89,16 @@ impl Pool {
         runtime::init();
         let cname = pool_name("spa_create", name)?;
         if vdevs.is_empty() {
-            return Err(Error::invalid("spa_create", "a pool needs at least one vdev"));
+            return Err(Error::invalid(
+                "spa_create",
+                "a pool needs at least one vdev",
+            ));
         }
         if layout == Layout::Mirror && vdevs.len() < 2 {
-            return Err(Error::invalid("spa_create", "a mirror needs at least two vdevs"));
+            return Err(Error::invalid(
+                "spa_create",
+                "a mirror needs at least two vdevs",
+            ));
         }
 
         let mut leaves = Vec::with_capacity(vdevs.len());
@@ -133,9 +139,18 @@ impl Pool {
 
         let props = no_cachefile_props();
         check("spa_create", unsafe {
-            sys::spa_create(cname.as_ptr(), root.0, props.0, ptr::null_mut(), ptr::null_mut())
+            sys::spa_create(
+                cname.as_ptr(),
+                root.0,
+                props.0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
         })?;
-        Ok(Pool { name: cname, exported: false })
+        Ok(Pool {
+            name: cname,
+            exported: false,
+        })
     }
 
     /// Import an exported pool by scanning `search_dirs` for its vdevs.
@@ -148,7 +163,10 @@ impl Pool {
         runtime::init();
         let cname = pool_name("spa_import", name)?;
         if search_dirs.is_empty() {
-            return Err(Error::invalid("zpool_find_config", "no directory to search"));
+            return Err(Error::invalid(
+                "zpool_find_config",
+                "no directory to search",
+            ));
         }
         let dirs: Vec<CString> = search_dirs
             .iter()
@@ -168,9 +186,8 @@ impl Pool {
             ..Default::default()
         };
         let mut config: *mut sys::nvlist_t = ptr::null_mut();
-        let rc = unsafe {
-            sys::zpool_find_config(&mut handle, cname.as_ptr(), &mut config, &mut args)
-        };
+        let rc =
+            unsafe { sys::zpool_find_config(&mut handle, cname.as_ptr(), &mut config, &mut args) };
         if rc != 0 {
             let desc = unsafe { CStr::from_ptr(sys::libpc_error_description(&mut handle)) };
             return Err(Error::from_errno("zpool_find_config", rc)
@@ -184,8 +201,10 @@ impl Pool {
             sys::nvlist_lookup_uint64(config.0, cstr_ptr(sys::ZPOOL_CONFIG_POOL_STATE), &mut state)
         };
         if rc == 0 && state == sys::POOL_STATE_DESTROYED as u64 {
-            return Err(Error::from_errno("zpool_find_config", crate::error::libc_errno::ENOENT)
-                .with_detail(format!("pool {name:?} was destroyed")));
+            return Err(
+                Error::from_errno("zpool_find_config", crate::error::libc_errno::ENOENT)
+                    .with_detail(format!("pool {name:?} was destroyed")),
+            );
         }
         let props = no_cachefile_props();
         check("spa_import", unsafe {
@@ -196,7 +215,10 @@ impl Pool {
                 sys::ZFS_IMPORT_NORMAL as u64,
             )
         })?;
-        Ok(Pool { name: cname, exported: false })
+        Ok(Pool {
+            name: cname,
+            exported: false,
+        })
     }
 
     /// The pool name.
@@ -296,10 +318,15 @@ impl Pool {
     /// be open).
     pub fn destroy_objset(&self, name: &str) -> Result<()> {
         if name.is_empty() {
-            return Err(Error::invalid("dsl_destroy_head", "cannot destroy the root dataset"));
+            return Err(Error::invalid(
+                "dsl_destroy_head",
+                "cannot destroy the root dataset",
+            ));
         }
         let full = self.dataset_name("dsl_destroy_head", name)?;
-        check("dsl_destroy_head", unsafe { sys::dsl_destroy_head(full.as_ptr()) })
+        check("dsl_destroy_head", unsafe {
+            sys::dsl_destroy_head(full.as_ptr())
+        })
     }
 
     /// Destroy the snapshot `<pool>/<dataset>@<snapshot>`.
@@ -322,7 +349,9 @@ impl Pool {
     /// marked as destroyed.
     pub fn destroy(mut self) -> Result<()> {
         self.exported = true;
-        check("spa_destroy", unsafe { sys::spa_destroy(self.name.as_ptr()) })
+        check("spa_destroy", unsafe {
+            sys::spa_destroy(self.name.as_ptr())
+        })
     }
 }
 
@@ -370,7 +399,9 @@ unsafe extern "C" fn refresh_config(
     handle: *mut c_void,
     tryconfig: *mut sys::nvlist_t,
 ) -> *mut sys::nvlist_t {
-    let f = sys::libzpool_config_ops.pco_refresh_config.expect("libzpool refresh_config");
+    let f = sys::libzpool_config_ops
+        .pco_refresh_config
+        .expect("libzpool refresh_config");
     f(handle, tryconfig)
 }
 
@@ -384,7 +415,9 @@ unsafe extern "C" fn pool_active(
         *isactive = 0;
         return 0;
     }
-    let f = sys::libzpool_config_ops.pco_pool_active.expect("libzpool pool_active");
+    let f = sys::libzpool_config_ops
+        .pco_pool_active
+        .expect("libzpool pool_active");
     f(handle, name, guid, isactive)
 }
 
@@ -416,8 +449,11 @@ fn path_cstring(op: &'static str, p: &Path) -> Result<CString> {
 }
 
 fn io_err(op: &'static str, e: std::io::Error) -> Error {
-    Error::from_errno(op, e.raw_os_error().unwrap_or(crate::error::libc_errno::EINVAL))
-        .with_detail(e.to_string())
+    Error::from_errno(
+        op,
+        e.raw_os_error().unwrap_or(crate::error::libc_errno::EINVAL),
+    )
+    .with_detail(e.to_string())
 }
 
 fn cstr(bytes: &'static [u8]) -> &'static CStr {

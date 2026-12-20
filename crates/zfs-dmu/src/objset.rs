@@ -135,7 +135,11 @@ impl<'pool> Objset<'pool> {
     /// transaction group that has not synced yet may be missing: call
     /// [`Objset::sync`] first if that matters.
     pub fn objects(&self) -> Objects<'_, 'pool> {
-        Objects { os: self, next: 0, done: false }
+        Objects {
+            os: self,
+            next: 0,
+            done: false,
+        }
     }
 
     /// Copy the bonus buffer of `object`.
@@ -157,7 +161,14 @@ impl<'pool> Objset<'pool> {
         let key = zap_key("zap_lookup", name)?;
         let mut v = 0u64;
         check("zap_lookup", unsafe {
-            sys::zap_lookup(self.raw(), zap, key.as_ptr(), 8, 1, &mut v as *mut u64 as *mut c_void)
+            sys::zap_lookup(
+                self.raw(),
+                zap,
+                key.as_ptr(),
+                8,
+                1,
+                &mut v as *mut u64 as *mut c_void,
+            )
         })?;
         Ok(v)
     }
@@ -222,15 +233,26 @@ impl<'pool> Objset<'pool> {
     fn zap_value_info_c(&self, zap: u64, key: &CStr) -> Result<ZapValueInfo> {
         let (mut integer_size, mut num_integers) = (0u64, 0u64);
         check("zap_length", unsafe {
-            sys::zap_length(self.raw(), zap, key.as_ptr(), &mut integer_size, &mut num_integers)
+            sys::zap_length(
+                self.raw(),
+                zap,
+                key.as_ptr(),
+                &mut integer_size,
+                &mut num_integers,
+            )
         })?;
-        Ok(ZapValueInfo { integer_size: integer_size as u8, num_integers })
+        Ok(ZapValueInfo {
+            integer_size: integer_size as u8,
+            num_integers,
+        })
     }
 
     /// Number of entries in the ZAP `zap`.
     pub fn zap_count(&self, zap: u64) -> Result<u64> {
         let mut n = 0;
-        check("zap_count", unsafe { sys::zap_count(self.raw(), zap, &mut n) })?;
+        check("zap_count", unsafe {
+            sys::zap_count(self.raw(), zap, &mut n)
+        })?;
         Ok(n)
     }
 
@@ -254,7 +276,13 @@ impl<'pool> Objset<'pool> {
     pub fn space(&self) -> (u64, u64) {
         let (mut refd, mut avail, mut usedobjs, mut availobjs) = (0, 0, 0, 0);
         unsafe {
-            sys::dmu_objset_space(self.raw(), &mut refd, &mut avail, &mut usedobjs, &mut availobjs)
+            sys::dmu_objset_space(
+                self.raw(),
+                &mut refd,
+                &mut avail,
+                &mut usedobjs,
+                &mut availobjs,
+            )
         };
         (refd, avail)
     }

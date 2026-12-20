@@ -15,11 +15,19 @@ pub struct Error {
 
 impl Error {
     pub(crate) fn from_errno(op: &'static str, errno: i32) -> Self {
-        Error { op, errno, detail: None }
+        Error {
+            op,
+            errno,
+            detail: None,
+        }
     }
 
     pub(crate) fn invalid(op: &'static str, detail: impl Into<String>) -> Self {
-        Error { op, errno: libc_errno::EINVAL, detail: Some(detail.into()) }
+        Error {
+            op,
+            errno: libc_errno::EINVAL,
+            detail: Some(detail.into()),
+        }
     }
 
     pub(crate) fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -51,7 +59,12 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} failed: {}", self.op, io::Error::from_raw_os_error(self.errno))?;
+        write!(
+            f,
+            "{} failed: {}",
+            self.op,
+            io::Error::from_raw_os_error(self.errno)
+        )?;
         if let Some(d) = &self.detail {
             write!(f, " ({d})")?;
         }

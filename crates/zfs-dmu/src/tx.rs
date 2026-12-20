@@ -52,15 +52,34 @@ enum Target {
 
 #[derive(Debug, Clone)]
 enum Hold {
-    Write { target: Target, offset: u64, len: u64 },
+    Write {
+        target: Target,
+        offset: u64,
+        len: u64,
+    },
     Bonus(Target),
-    Free { object: u64, offset: u64, len: u64 },
-    Zap { target: Target, add: bool },
+    Free {
+        object: u64,
+        offset: u64,
+        len: u64,
+    },
+    Zap {
+        target: Target,
+        add: bool,
+    },
 }
 
 fn covers(h_off: u64, h_len: u64, off: u64, len: u64) -> bool {
-    let h_end = if h_len == OBJECT_END { u64::MAX } else { h_off.saturating_add(h_len) };
-    let end = if len == OBJECT_END { u64::MAX } else { off.saturating_add(len) };
+    let h_end = if h_len == OBJECT_END {
+        u64::MAX
+    } else {
+        h_off.saturating_add(h_len)
+    };
+    let end = if len == OBJECT_END {
+        u64::MAX
+    } else {
+        off.saturating_add(len)
+    };
     off >= h_off && end <= h_end
 }
 
@@ -113,7 +132,10 @@ impl<'os> TxBuilder<'os> {
             return self;
         }
         if offset.checked_add(len).is_none() {
-            self.fail(Error::invalid("dmu_tx_hold_write", "offset + len overflows"));
+            self.fail(Error::invalid(
+                "dmu_tx_hold_write",
+                "offset + len overflows",
+            ));
             return self;
         }
         let obj = match target {
@@ -121,7 +143,11 @@ impl<'os> TxBuilder<'os> {
             Target::New => sys::DMU_NEW_OBJECT,
         };
         unsafe { sys::dmu_tx_hold_write(self.tx.as_ptr(), obj, offset, len as c_int) };
-        self.holds.push(Hold::Write { target, offset, len });
+        self.holds.push(Hold::Write {
+            target,
+            offset,
+            len,
+        });
         self
     }
 
@@ -137,7 +163,11 @@ impl<'os> TxBuilder<'os> {
     /// with [`Tx::free_object`].
     pub fn hold_free(&mut self, object: u64, offset: u64, len: u64) -> &mut Self {
         unsafe { sys::dmu_tx_hold_free(self.tx.as_ptr(), object, offset, len) };
-        self.holds.push(Hold::Free { object, offset, len });
+        self.holds.push(Hold::Free {
+            object,
+            offset,
+            len,
+        });
         self
     }
 
@@ -226,7 +256,9 @@ impl<'os> TxBuilder<'os> {
         if self.os.is_readonly() {
             return Err(Error::from_errno("dmu_tx_assign", 30 /* EROFS */));
         }
-        check("dmu_tx_assign", unsafe { sys::dmu_tx_assign(self.tx.as_ptr(), flags) })?;
+        check("dmu_tx_assign", unsafe {
+            sys::dmu_tx_assign(self.tx.as_ptr(), flags)
+        })?;
         let me = std::mem::ManuallyDrop::new(self);
         Ok(Tx {
             os: me.os,
@@ -282,7 +314,10 @@ impl<'os> Tx<'os> {
         if ok {
             Ok(())
         } else {
-            Err(Error::invalid(op, format!("not declared on the TxBuilder: {}", what())))
+            Err(Error::invalid(
+                op,
+                format!("not declared on the TxBuilder: {}", what()),
+            ))
         }
     }
 
@@ -306,20 +341,34 @@ impl<'os> Tx<'os> {
     /// Allocate a new object of type `ty`, choosing its data block size (a
     /// power of two between 512 B and 16 MiB) and the size of its bonus
     /// buffer (at most [`MAX_BONUS_LEN`]).
-    pub fn create_object_with(&mut self, ty: ObjectType, block_size: u32, bonus_len: u16) -> Result<u64> {
+    pub fn create_object_with(
+        &mut self,
+        ty: ObjectType,
+        block_size: u32,
+        bonus_len: u16,
+    ) -> Result<u64> {
         const OP: &str = "dmu_object_alloc";
         ty.validate_alloc(OP)?;
         if !block_size.is_power_of_two()
-            || block_size < sys::SPA_MINBLOCKSIZE
-            || block_size > sys::SPA_MAXBLOCKSIZE
+            || !(sys::SPA_MINBLOCKSIZE..=sys::SPA_MAXBLOCKSIZE).contains(&block_size)
         {
-            return Err(Error::invalid(OP, format!("invalid block size {block_size}")));
+            return Err(Error::invalid(
+                OP,
+                format!("invalid block size {block_size}"),
+            ));
         }
         if bonus_len > MAX_BONUS_LEN {
-            return Err(Error::invalid(OP, format!("bonus buffer larger than {MAX_BONUS_LEN}")));
+            return Err(Error::invalid(
+                OP,
+                format!("bonus buffer larger than {MAX_BONUS_LEN}"),
+            ));
         }
         self.take_new_object(OP)?;
-        let bonus_type = if bonus_len == 0 { ObjectType::NONE } else { ObjectType::UINT8_METADATA };
+        let bonus_type = if bonus_len == 0 {
+            ObjectType::NONE
+        } else {
+            ObjectType::UINT8_METADATA
+        };
         let obj = unsafe {
             sys::dmu_object_alloc(
                 self.os.raw(),
@@ -342,9 +391,8 @@ impl<'os> Tx<'os> {
             return Err(Error::invalid(OP, format!("{ty:?} is not a ZAP type")));
         }
         self.take_new_object(OP)?;
-        let obj = unsafe {
-            sys::zap_create(self.os.raw(), ty.0, sys::DMU_OT_NONE, 0, self.tx.as_ptr())
-        };
+        let obj =
+            unsafe { sys::zap_create(self.os.raw(), ty.0, sys::DMU_OT_NONE, 0, self.tx.as_ptr()) };
         self.created.push(obj);
         self.created_zaps.push(obj);
         Ok(obj)
@@ -354,12 +402,16 @@ impl<'os> Tx<'os> {
     pub fn write(&mut self, object: u64, offset: u64, data: &[u8]) -> Result<()> {
         let len = data.len() as u64;
         let ok = self.holds.iter().any(|h| match *h {
-            Hold::Write { target, offset: ho, len: hl } => {
-                self.target_ok(object, target) && covers(ho, hl, offset, len)
-            }
+            Hold::Write {
+                target,
+                offset: ho,
+                len: hl,
+            } => self.target_ok(object, target) && covers(ho, hl, offset, len),
             _ => false,
         });
-        self.require("dmu_write", ok, || format!("write of {len} bytes at {offset} in object {object}"))?;
+        self.require("dmu_write", ok, || {
+            format!("write of {len} bytes at {offset} in object {object}")
+        })?;
         unsafe {
             sys::dmu_write(
                 self.os.raw(),
@@ -377,17 +429,25 @@ impl<'os> Tx<'os> {
     /// Replace the beginning of the bonus buffer of `object` with `data`.
     pub fn write_bonus(&mut self, object: u64, data: &[u8]) -> Result<()> {
         const OP: &str = "dmu_bonus_hold";
-        let ok = self.holds.iter().any(|h| matches!(*h, Hold::Bonus(t) if self.target_ok(object, t)));
+        let ok = self
+            .holds
+            .iter()
+            .any(|h| matches!(*h, Hold::Bonus(t) if self.target_ok(object, t)));
         self.require(OP, ok, || format!("bonus of object {object}"))?;
         let tag = 0u8;
         let mut db = ptr::null_mut();
-        check(OP, unsafe { sys::dmu_bonus_hold(self.os.raw(), object, tag_ptr(&tag), &mut db) })?;
+        check(OP, unsafe {
+            sys::dmu_bonus_hold(self.os.raw(), object, tag_ptr(&tag), &mut db)
+        })?;
         let res = unsafe {
             let size = (*db).db_size as usize;
             if data.len() > size {
                 Err(Error::invalid(
                     OP,
-                    format!("bonus buffer of object {object} is {size} bytes, got {}", data.len()),
+                    format!(
+                        "bonus buffer of object {object} is {size} bytes, got {}",
+                        data.len()
+                    ),
                 ))
             } else {
                 sys::dmu_buf_will_dirty(db, self.tx.as_ptr());
@@ -401,16 +461,22 @@ impl<'os> Tx<'os> {
 
     fn free_declared(&self, object: u64, offset: u64, len: u64) -> bool {
         self.holds.iter().any(|h| match *h {
-            Hold::Free { object: o, offset: ho, len: hl } => o == object && covers(ho, hl, offset, len),
+            Hold::Free {
+                object: o,
+                offset: ho,
+                len: hl,
+            } => o == object && covers(ho, hl, offset, len),
             _ => false,
         })
     }
 
     /// Free `len` bytes at `offset` of `object` (they read back as zeroes).
     pub fn free_range(&mut self, object: u64, offset: u64, len: u64) -> Result<()> {
-        self.require("dmu_free_range", self.free_declared(object, offset, len), || {
-            format!("free of {len} bytes at {offset} in object {object}")
-        })?;
+        self.require(
+            "dmu_free_range",
+            self.free_declared(object, offset, len),
+            || format!("free of {len} bytes at {offset} in object {object}"),
+        )?;
         check("dmu_free_range", unsafe {
             sys::dmu_free_range(self.os.raw(), object, offset, len, self.tx.as_ptr())
         })
@@ -418,9 +484,11 @@ impl<'os> Tx<'os> {
 
     /// Free `object` entirely. Needs `hold_free(object, 0, OBJECT_END)`.
     pub fn free_object(&mut self, object: u64) -> Result<()> {
-        self.require("dmu_object_free", self.free_declared(object, 0, OBJECT_END), || {
-            format!("free of the whole object {object}")
-        })?;
+        self.require(
+            "dmu_object_free",
+            self.free_declared(object, 0, OBJECT_END),
+            || format!("free of the whole object {object}"),
+        )?;
         check("dmu_object_free", unsafe {
             sys::dmu_object_free(self.os.raw(), object, self.tx.as_ptr())
         })
@@ -433,6 +501,7 @@ impl<'os> Tx<'os> {
         }) && (!self.created.contains(&zap) || self.created_zaps.contains(&zap))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn zap_write(
         &mut self,
         op: &'static str,
@@ -444,12 +513,30 @@ impl<'os> Tx<'os> {
         update: bool,
     ) -> Result<()> {
         let key = zap_key(op, name)?;
-        self.require(op, self.zap_declared(zap, true), || format!("adding to ZAP {zap}"))?;
+        self.require(op, self.zap_declared(zap, true), || {
+            format!("adding to ZAP {zap}")
+        })?;
         let rc = unsafe {
             if update {
-                sys::zap_update(self.os.raw(), zap, key.as_ptr(), int_size, num, val, self.tx.as_ptr())
+                sys::zap_update(
+                    self.os.raw(),
+                    zap,
+                    key.as_ptr(),
+                    int_size,
+                    num,
+                    val,
+                    self.tx.as_ptr(),
+                )
             } else {
-                sys::zap_add(self.os.raw(), zap, key.as_ptr(), int_size, num, val, self.tx.as_ptr())
+                sys::zap_add(
+                    self.os.raw(),
+                    zap,
+                    key.as_ptr(),
+                    int_size,
+                    num,
+                    val,
+                    self.tx.as_ptr(),
+                )
             }
         };
         check(op, rc)
@@ -458,12 +545,28 @@ impl<'os> Tx<'os> {
     /// Add `name -> value` to the ZAP `zap`. Fails with `EEXIST` if `name` is
     /// already there.
     pub fn zap_add_u64(&mut self, zap: u64, name: &str, value: u64) -> Result<()> {
-        self.zap_write("zap_add", zap, name, 8, 1, &value as *const u64 as *const c_void, false)
+        self.zap_write(
+            "zap_add",
+            zap,
+            name,
+            8,
+            1,
+            &value as *const u64 as *const c_void,
+            false,
+        )
     }
 
     /// Set `name -> value` in the ZAP `zap`, replacing any previous value.
     pub fn zap_update_u64(&mut self, zap: u64, name: &str, value: u64) -> Result<()> {
-        self.zap_write("zap_update", zap, name, 8, 1, &value as *const u64 as *const c_void, true)
+        self.zap_write(
+            "zap_update",
+            zap,
+            name,
+            8,
+            1,
+            &value as *const u64 as *const c_void,
+            true,
+        )
     }
 
     /// Set `name -> values` (an array of `u64`) in the ZAP `zap`.
@@ -471,7 +574,15 @@ impl<'os> Tx<'os> {
         if values.is_empty() {
             return Err(Error::invalid("zap_update", "empty value"));
         }
-        self.zap_write("zap_update", zap, name, 8, values.len() as u64, values.as_ptr() as *const c_void, true)
+        self.zap_write(
+            "zap_update",
+            zap,
+            name,
+            8,
+            values.len() as u64,
+            values.as_ptr() as *const c_void,
+            true,
+        )
     }
 
     /// Set `name -> bytes` in the ZAP `zap`. ZAP values are meant to be
@@ -482,16 +593,29 @@ impl<'os> Tx<'os> {
             return Err(Error::invalid("zap_update", "empty value"));
         }
         if bytes.len() > sys::ZAP_MAXVALUELEN as usize {
-            return Err(Error::from_errno("zap_update", crate::error::libc_errno::EOVERFLOW)
-                .with_detail(format!("ZAP values are limited to {} bytes", sys::ZAP_MAXVALUELEN)));
+            return Err(
+                Error::from_errno("zap_update", crate::error::libc_errno::EOVERFLOW).with_detail(
+                    format!("ZAP values are limited to {} bytes", sys::ZAP_MAXVALUELEN),
+                ),
+            );
         }
-        self.zap_write("zap_update", zap, name, 1, bytes.len() as u64, bytes.as_ptr() as *const c_void, true)
+        self.zap_write(
+            "zap_update",
+            zap,
+            name,
+            1,
+            bytes.len() as u64,
+            bytes.as_ptr() as *const c_void,
+            true,
+        )
     }
 
     /// Remove `name` from the ZAP `zap`. Fails with `ENOENT` if it is absent.
     pub fn zap_remove(&mut self, zap: u64, name: &str) -> Result<()> {
         let key = zap_key("zap_remove", name)?;
-        self.require("zap_remove", self.zap_declared(zap, false), || format!("removing from ZAP {zap}"))?;
+        self.require("zap_remove", self.zap_declared(zap, false), || {
+            format!("removing from ZAP {zap}")
+        })?;
         check("zap_remove", unsafe {
             sys::zap_remove(self.os.raw(), zap, key.as_ptr(), self.tx.as_ptr())
         })
@@ -544,7 +668,11 @@ impl Drop for Tx<'_> {
 
 unsafe extern "C" fn commit_trampoline(data: *mut c_void, error: c_int) {
     let f: Box<Box<dyn FnOnce(Result<()>) + Send>> = Box::from_raw(data as *mut _);
-    let res = if error == 0 { Ok(()) } else { Err(Error::from_errno("dmu_tx commit", error)) };
+    let res = if error == 0 {
+        Ok(())
+    } else {
+        Err(Error::from_errno("dmu_tx commit", error))
+    };
     // Never unwind into C.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(res)));
 }

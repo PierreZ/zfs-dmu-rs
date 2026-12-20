@@ -28,7 +28,8 @@ fn write_read_object() {
 
     let data = b"hello, dmu";
     let mut tx = os.tx();
-    tx.hold_new_object().hold_new_object_write(0, data.len() as u64);
+    tx.hold_new_object()
+        .hold_new_object_write(0, data.len() as u64);
     let mut tx = tx.assign().unwrap();
     let obj = tx.create_object(ObjectType::UINT8_DATA).unwrap();
     tx.write(obj, 0, data).unwrap();
@@ -104,7 +105,10 @@ fn unassigned_tx_is_aborted() {
         drop(tx);
     }
     os.sync();
-    assert_eq!(os.objects().collect::<Result<Vec<_>, _>>().unwrap(), vec![ROOT_ZAP]);
+    assert_eq!(
+        os.objects().collect::<Result<Vec<_>, _>>().unwrap(),
+        vec![ROOT_ZAP]
+    );
 }
 
 #[test]
@@ -125,7 +129,10 @@ fn zap_directory() {
     }
     tx.zap_update_bytes(dir, "blob", b"some bytes").unwrap();
     tx.zap_update_u64s(dir, "array", &[1, 2, 3]).unwrap();
-    assert!(tx.zap_add_u64(dir, "key-00000", 7).unwrap_err().is_already_exists());
+    assert!(tx
+        .zap_add_u64(dir, "key-00000", 7)
+        .unwrap_err()
+        .is_already_exists());
     tx.commit();
 
     assert_eq!(os.zap_lookup_u64(ROOT_ZAP, "dir").unwrap(), dir);
@@ -160,7 +167,9 @@ fn bonus_buffer() {
     let mut tx = os.tx();
     tx.hold_new_object();
     let mut tx = tx.assign().unwrap();
-    let obj = tx.create_object_with(ObjectType::UINT8_DATA, 4096, 64).unwrap();
+    let obj = tx
+        .create_object_with(ObjectType::UINT8_DATA, 4096, 64)
+        .unwrap();
     tx.write_bonus(obj, &42u64.to_le_bytes()).unwrap();
     assert!(tx.write_bonus(obj, &[0; 65]).is_err());
     tx.commit();
@@ -187,7 +196,8 @@ fn large_object_and_frees() {
     let block = 128 * 1024;
     let data: Vec<u8> = (0..8 * block).map(|i| (i % 251) as u8).collect();
     let mut tx = os.tx();
-    tx.hold_new_object().hold_new_object_write(0, data.len() as u64);
+    tx.hold_new_object()
+        .hold_new_object_write(0, data.len() as u64);
     let mut tx = tx.assign().unwrap();
     let obj = tx.create_object(ObjectType::UINT8_DATA).unwrap();
     tx.write(obj, 0, &data).unwrap();
@@ -203,7 +213,10 @@ fn large_object_and_frees() {
     let mut tx = tx.assign().unwrap();
     tx.free_range(obj, block as u64, block as u64).unwrap();
     tx.commit_sync();
-    assert_eq!(os.read_vec(obj, block as u64, block).unwrap(), vec![0; block]);
+    assert_eq!(
+        os.read_vec(obj, block as u64, block).unwrap(),
+        vec![0; block]
+    );
     assert_eq!(os.read_vec(obj, 0, block).unwrap(), &data[..block]);
     assert_eq!(os.object_info(obj).unwrap().fill_count, 7);
 
@@ -249,7 +262,9 @@ fn commit_callbacks() {
     let txg = tx.txg();
     tx.on_commit(move |res| send.send(res).unwrap());
     tx.commit();
-    let res = recv.recv_timeout(Duration::from_secs(60)).expect("callback never ran");
+    let res = recv
+        .recv_timeout(Duration::from_secs(60))
+        .expect("callback never ran");
     assert!(res.is_ok());
     assert!(pool.last_synced_txg() >= txg);
 }
@@ -336,9 +351,11 @@ fn concurrent_writers() {
                 for i in 0..50u64 {
                     let key = format!("t{t}-{i}");
                     let mut tx = os.tx();
-                    tx.hold_new_object()
-                        .hold_new_object_write(0, 8)
-                        .hold_zap(ROOT_ZAP, true, Some(&key));
+                    tx.hold_new_object().hold_new_object_write(0, 8).hold_zap(
+                        ROOT_ZAP,
+                        true,
+                        Some(&key),
+                    );
                     let mut tx = tx.assign().unwrap();
                     let obj = tx.create_object(ObjectType::UINT64_DATA).unwrap();
                     tx.write(obj, 0, &(t * 1000 + i).to_le_bytes()).unwrap();
