@@ -93,6 +93,14 @@ fn main() {
         .allowlist_var("ZPOOL_CONFIG_.*")
         .allowlist_var("VDEV_TYPE_.*")
         .allowlist_function("zpool_prop_to_name|zfs_prop_to_name")
+        // Dataset properties (compression, checksum, recordsize, copies...).
+        .allowlist_function("dsl_props_set|dsl_prop_get_integer")
+        .allowlist_function("zfs_name_to_prop|zfs_prop_(string_to_index|index_to_string|get_type|valid_for_type|readonly|default_numeric)")
+        .allowlist_type("zprop_type_t|zprop_source_t|zfs_type_t")
+        .allowlist_var("ZPROP_.*")
+        // Pool-wide space and dedup accounting.
+        .allowlist_function("metaslab_class_get_(alloc|space)|spa_(normal|special|dedup)_class|spa_get_dspace|ddt_get_pool_dedup_ratio")
+        .opaque_type("metaslab_class|ddt.*")
         // Name validation, as zpool(8) and zfs(8) do it.
         .allowlist_function("(pool|entity|dataset|snapshot|zfs_component)_namecheck")
         .allowlist_type("namecheck_err_t")

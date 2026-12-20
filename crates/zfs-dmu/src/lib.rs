@@ -57,6 +57,7 @@ pub mod blocks;
 mod error;
 mod objset;
 mod pool;
+mod props;
 mod runtime;
 mod tx;
 mod types;
@@ -66,9 +67,11 @@ pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
 pub use error::{Error, Result};
 pub use objset::{DatasetInfo, Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
+pub use props::SETTABLE_PROPERTIES;
 pub use runtime::init;
 pub use tx::{
-    Tx, TxBuilder, DEFAULT_BLOCK_SIZE, MAX_ACCESS, MAX_BONUS_LEN, MAX_OBJECT, OBJECT_END,
+    max_bonus_len, Tx, TxBuilder, DEFAULT_BLOCK_SIZE, MAX_ACCESS, MAX_BONUS_LEN, MAX_DNODE_SIZE,
+    MAX_OBJECT, OBJECT_END,
 };
 pub use types::{ObjectInfo, ObjectType};
 pub use zap::{ZapEntries, ZapEntry, ZapValueInfo};

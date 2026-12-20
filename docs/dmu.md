@@ -211,6 +211,50 @@ That object is `zfs_dmu::ROOT_ZAP`.
 object of an objset with `dmu_object_next` and prints its dnode, like a
 miniature `zdb -dd`.*
 
+### Properties
+
+*Example: [`properties`](../crates/zfs-dmu/examples/properties.rs).*
+
+Dataset properties (`zfs set`) live in a ZAP in the MOS, managed by the DSL
+(`dsl_prop.c`). Children inherit them. An objset registers callbacks for the
+ones the DMU uses (`dmu_objset_open_impl`), so a change takes effect for the
+next block written, on an objset that is already open. `dmu_write_policy`
+reads them for every block it writes:
+
+| Property | What the DMU does with it |
+|---|---|
+| `compression` | Algorithm for data blocks (metadata is always lz4 when enabled). Blocks that do not shrink by at least 12.5% are stored uncompressed. |
+| `checksum` | Checksum of every block pointer below the objset. `sha256`, `sha512`, `skein`, `blake3` are cryptographically strong, which dedup requires. |
+| `copies` | Number of DVAs for data blocks (1 to 3), even on a single disk. Metadata gets one more, up to 3. |
+| `dedup` | Look up every new block's checksum in the dedup table (DDT). On a hit, add a reference instead of writing. |
+| `recordsize` | The ZPL's maximum block size. The DMU itself takes the block size per object, at allocation. |
+| `redundant_metadata`, `primarycache`, `secondarycache`, `dnodesize` | Extra metadata copies, what the ARC/L2ARC cache, default dnode size for the ZPL |
+
+Every block pointer records its own compression, checksum and copies, so
+blocks written before a change stay readable as they are. In this crate
+`Pool::set_property(dataset, name, value)` takes the same names and values as
+`zfs set`, validates them (libzpool's `dsl_props_set` trusts its caller), and
+`Pool::property(dataset, name)` returns the effective value. The example
+writes the same 8 MiB of log lines with each setting:
+
+```text
+compression       on disk      ratio
+off             8.01 MiB    1.00x
+lz4             3.39 MiB    2.36x
+gzip-9          1.91 MiB    4.18x
+zstd            1.98 MiB    4.04x
+zstd-19         1.56 MiB    5.12x
+
+dedup   objects   blocks   dedup'd bps   on disk (logical 24.00 MiB)
+off           3      192             0     24.02 MiB
+on            3      192           192      8.04 MiB
+```
+
+Dataset space accounting (`used`, `referenced`) charges every reference to a
+block, deduplicated or not. Only pool-wide allocation (`Pool::allocated_bytes`,
+`metaslab_class_get_alloc`) and the dedup ratio (`Pool::dedup_ratio_percent`)
+show what dedup saved.
+
 ## 5. dbufs and the ARC
 
 In memory, the DMU caches object blocks as **dbufs** (`dmu_buf_impl_t`, with
@@ -499,7 +543,7 @@ the same trick ZPL directory entries use (`ZFS_DIRENT_OBJ` /
 the bonus) and the `bonus_buffer` test.*
 
 The bonus buffer is a small byte area inside the dnode itself (up to 320 bytes
-with 512-byte dnodes). It is read together with the dnode, so it costs no extra
+with 512-byte dnodes, more with large dnodes, below). It is read together with the dnode, so it costs no extra
 I/O, which makes it the natural home for per-object metadata. The ZPL stores
 the inode there (`znode_phys_t`, nowadays as **system attributes**, a
 self-describing format managed by `module/zfs/sa.c`, which can overflow into a
@@ -510,6 +554,32 @@ You read it with `dmu_bonus_hold` and modify it in a transaction that holds
 chosen at allocation time (`dmu_object_alloc(..., bonus_type, bonus_len, tx)`).
 In this crate, `Tx::create_object_with(type, block_size, bonus_len)` sets them,
 `Tx::write_bonus` writes and `Objset::read_bonus` reads.
+
+### Large dnodes
+
+*Example: [`dnodes`](../crates/zfs-dmu/examples/dnodes.rs).*
+
+With the `large_dnode` feature, a dnode can be 1, 2, 4, 8 or 16 KiB. It takes
+that many consecutive 512-byte *slots* in the meta-dnode, and everything past
+the core and the first block pointer becomes bonus space:
+`dnode_size - 64 - 128` bytes, so 1856 bytes for 2 KiB and 16192 for 16 KiB
+(`zfs_dmu::max_bonus_len`). The ZPL uses this (`dnodesize=auto`) to keep
+extended attributes inside the dnode instead of in a spill block.
+`Tx::create_object_dnsize(type, block_size, bonus_len, dnode_size)`
+allocates one.
+
+The example stores 1 KiB of metadata for each of 2000 objects, once as the
+first data block of objects with classic dnodes, once in the bonus buffer of
+2 KiB dnodes. Reading it all back with a cold cache is about 6 times faster
+with large dnodes. Each object's dnode has to be read anyway, and with a
+large dnode the metadata comes with it, with no second block to find,
+read and verify. The price is density: a 16 KiB dnode block holds 8 such
+dnodes instead of 32. Dnode blocks are metadata, so they are also stored
+twice.
+
+Note that a dnode's bonus dbuf spans the whole bonus area, which can be
+larger than the bonus length the object was created with. `read_bonus` and
+`write_bonus` stick to the object's bonus length (`ObjectInfo::bonus_size`).
 
 ## 10. How the ZPL, zvols and Lustre use the DMU
 
@@ -600,6 +670,9 @@ Limits:
 | `dmu_tx_abort` | `Drop for TxBuilder` | Always safe before assign |
 | `dmu_tx_assign(WAIT / NOWAIT)` | `TxBuilder::assign` / `try_assign` | Returns a `Tx` |
 | `dmu_object_alloc` | `Tx::create_object(_with)` | Needs `hold_new_object` |
+| `dmu_object_alloc_dnsize` | `Tx::create_object_dnsize` | Large dnodes, bonus up to `max_bonus_len(size)` |
+| `dsl_props_set` / `dsl_prop_get_integer` | `Pool::set_property` / `Pool::property` | Allowlist in `SETTABLE_PROPERTIES`, values validated |
+| `metaslab_class_get_alloc`, `ddt_get_pool_dedup_ratio` | `Pool::allocated_bytes`, `Pool::dedup_ratio_percent` | Pool-wide, as of the last synced txg |
 | `zap_create` | `Tx::create_zap` | Needs `hold_new_zap` |
 | `dmu_write` | `Tx::write` | Checked against write holds |
 | `dmu_free_range` / `dmu_object_free` | `Tx::free_range` / `Tx::free_object` | Checked against free holds |
