@@ -1,17 +1,11 @@
-[package]
-name = "zfs-dmu"
-version = "0.1.0"
+[workspace]
+resolver = "2"
+members = ["crates/zfs-dmu-sys", "crates/zfs-dmu"]
+
+[workspace.package]
 authors = ["Pierre Zemb <contact@pierrezemb.fr>"]
-edition = "2018"
-keywords = ["zfs", "dmu"]
+edition = "2021"
+license = "Apache-2.0"
 repository = "https://github.com/PierreZ/zfs-dmu-rs"
 homepage = "https://github.com/PierreZ/zfs-dmu-rs"
-description = """
-Bindings to zfs-dmu-sys to manipulate ZFS's DMU
-"""
-categories = ["api-bindings"]
-
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[dependencies]
-zfs-dmu-sys = { version = "0.8.1", path = "zfs-dmu-sys" }
+rust-version = "1.80"
