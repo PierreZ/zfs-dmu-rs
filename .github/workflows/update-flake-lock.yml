@@ -1,0 +1,23 @@
+# Dependabot does not understand flake.lock: bump nixpkgs (and so OpenZFS,
+# Rust, clang...) weekly through a PR, which CI then validates.
+name: update flake.lock
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      - uses: DeterminateSystems/update-flake-lock@v29
+        with:
+          pr-title: "flake.lock: update nixpkgs"
+          pr-labels: dependencies

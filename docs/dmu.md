@@ -1,0 +1,569 @@
+# The ZFS DMU, explained
+
+This document explains the **DMU** (Data Management Unit), the transactional
+object store at the heart of ZFS, and how this repository lets you drive it
+from Rust. It is written against OpenZFS 2.4 (the version the flake pins);
+file and symbol names refer to the [OpenZFS source tree](https://github.com/openzfs/zfs).
+
+Every concept below links to a runnable example. Run any of them with
+`nix run .#<name>` (or `cargo run --example <name>` inside `nix develop`).
+
+- [1. Where the DMU sits](#1-where-the-dmu-sits)
+- [2. From disks to a tree of blocks: the SPA](#2-from-disks-to-a-tree-of-blocks-the-spa)
+- [3. Objects and dnodes](#3-objects-and-dnodes)
+- [4. Object sets](#4-object-sets)
+- [5. dbufs and the ARC](#5-dbufs-and-the-arc)
+- [6. Transactions and transaction groups](#6-transactions-and-transaction-groups)
+- [7. Copy-on-write, snapshots and space](#7-copy-on-write-snapshots-and-space)
+- [8. The ZAP](#8-the-zap)
+- [9. The bonus buffer](#9-the-bonus-buffer)
+- [10. How the ZPL, zvols and Lustre use the DMU](#10-how-the-zpl-zvols-and-lustre-use-the-dmu)
+- [11. Running kernel code in userspace: libzpool](#11-running-kernel-code-in-userspace-libzpool)
+- [12. The DMU API, and its Rust mapping](#12-the-dmu-api-and-its-rust-mapping)
+- [13. Pitfalls](#13-pitfalls)
+- [14. Further reading](#14-further-reading)
+
+---
+
+## 1. Where the DMU sits
+
+ZFS is a stack of layers. Read it from the bottom up:
+
+```
+            consumers   ┌─────────┐  ┌─────────┐  ┌──────────────┐  ┌───────────┐
+                        │   ZPL   │  │  ZVOL   │  │ Lustre (OSD) │  │ this repo │
+                        │ (POSIX) │  │ (block) │  │              │  │           │
+                        └────┬────┘  └────┬────┘  └──────┬───────┘  └─────┬─────┘
+                             │  ZIL (intent log), ZAP, SA (system attributes)
+                        ┌────┴────────────┴──────────────┴────────────────┴─────┐
+ datasets, snapshots ── │ DSL: Dataset and Snapshot Layer                       │
+                        ├───────────────────────────────────────────────────────┤
+ objects, txs ───────── │ DMU: Data Management Unit                             │
+                        │   objsets · dnodes · dbufs · transactions             │
+                        ├───────────────────────────────────────────────────────┤
+ caching ────────────── │ ARC: Adaptive Replacement Cache (+ L2ARC)             │
+                        ├───────────────────────────────────────────────────────┤
+ I/O pipeline ───────── │ ZIO: checksums, compression, encryption, dedup, gang  │
+                        ├───────────────────────────────────────────────────────┤
+ storage ────────────── │ SPA: Storage Pool Allocator · vdevs · metaslabs        │
+                        └───────────────────────────────────────────────────────┘
+                              files            disks           mirrors / raidz
+```
+
+- The **SPA** turns a set of devices (vdevs) into one pool of blocks. It
+  allocates space, and owns redundancy (mirror, raidz, draid) and the pool's
+  root (the uberblock).
+- The **ZIO** pipeline is how every block reaches the disk: compress, encrypt,
+  checksum, allocate, write. Reads run it the other way, verifying checksums
+  and self-healing from redundant copies.
+- The **ARC** caches blocks in memory.
+- The **DMU** sits on top of these. It presents the pool as **object sets**
+  that contain **objects**. An object is a sparse array of bytes plus a small
+  "bonus" buffer. The DMU guarantees that changes are **transactional**:
+  a group of modifications reaches the disk entirely or not at all.
+- Everything else is built on objects. The DSL keeps the list of datasets
+  and their properties in objects. A ZFS filesystem (the ZPL) is a set of
+  objects: one per file, one ZAP per directory. A zvol is one big object.
+
+The DMU's contract is small. Most of the cleverness of ZFS (checksums,
+copy-on-write, snapshots, compression) happens below it or because of it, so
+any DMU consumer gets those for free. This repository is such a consumer:
+the examples build a key-value store and a tiny filesystem directly on DMU
+objects.
+
+## 2. From disks to a tree of blocks: the SPA
+
+You need a little SPA background to understand what a DMU commit really does.
+
+**Vdevs.** A pool is a tree of virtual devices. Leaves are disks or files.
+Interior vdevs (mirror, raidz) add redundancy. Each top-level vdev is cut into
+**metaslabs** (a few hundred per vdev), which are the units of space
+allocation. *Example: [`hello`](../crates/zfs-dmu/examples/hello.rs) creates a
+pool on one sparse file, and the `mirror_pool` test uses a two-file mirror.*
+
+**Block pointers.** ZFS never addresses data by "disk + offset" alone. A
+128-byte `blkptr_t` (`include/sys/spa.h`) holds:
+
+- up to three **DVAs** (data virtual addresses: vdev + offset + size), which
+  are the copies of the block;
+- the logical and physical (compressed) sizes, and the compression algorithm;
+- the **checksum** of the block's contents (256 bits);
+- the **birth txg**, the transaction group in which the block was written;
+- the block's type and level in its tree, and a fill count.
+
+Because a parent block stores the checksum of each child, the whole pool is a
+**Merkle tree**. A block is trusted only if its checksum matches the one held
+by its parent. Silent corruption is therefore detected, and repaired from
+another copy when one exists.
+
+**The uberblock.** The root of the tree is the *uberblock*. Each vdev has four
+copies of the **label** (two at the start of the device, two at the end), and
+each label holds a 128 KiB ring of uberblocks. Every transaction group that
+syncs writes a new uberblock into the next slot of the ring. On import, ZFS
+picks the valid uberblock with the highest txg. This is the commit point of
+the whole pool. *Example: `zdb -l <vdev>` on any pool created by the examples
+prints the labels. The [`txg`](../crates/zfs-dmu/examples/txg.rs) example
+kills its process mid-flight and shows that the pool comes back at the last
+uberblock.*
+
+## 3. Objects and dnodes
+
+An **object** is identified by a 64-bit number inside an object set. Object
+numbers are small integers handed out by `dmu_object_alloc` (at most 2^48 per
+objset). An object is described by its **dnode**, `dnode_phys_t`
+(`include/sys/dnode.h`). A dnode is 512 bytes by default, or up to 16 KiB with
+the `large_dnode` feature, and contains:
+
+| Field | Meaning |
+|---|---|
+| `dn_type` | Object type (`dmu_object_type_t`): plain file, directory ZAP, `UINT8_DATA`, ... |
+| `dn_datablkszsec` | Data block size, from 512 B to 16 MiB (above 128 KiB needs `large_blocks`) |
+| `dn_indblkshift` | Indirect block size (128 KiB by default) |
+| `dn_nlevels` | Height of the block tree (1 = the dnode points straight at data blocks) |
+| `dn_nblkptr` | Number of block pointers in the dnode (1 to 3) |
+| `dn_maxblkid` | Highest allocated block number |
+| `dn_bonustype`, `dn_bonuslen` | Type and size of the bonus buffer |
+| `dn_checksum`, `dn_compress` | Per-object override, usually "inherit" |
+| `dn_blkptr[]` | The roots of the block tree |
+| bonus area | Bytes the consumer owns: `512 - 64 (core) - 128 × nblkptr` (320 with one block pointer) |
+
+**The block tree.** An object is a sparse array of fixed-size *data blocks*.
+Block `n` covers bytes `[n × blksz, (n+1) × blksz)`. The dnode's block pointers
+point either at data blocks (`nlevels == 1`) or at *indirect blocks*. An
+indirect block is an array of block pointers: a 128 KiB indirect block holds
+1024 of them. Each extra level therefore multiplies the reachable size by 1024.
+Unwritten regions are **holes**. They have no blocks, read as zeroes, and use
+no space. Freeing a range (`dmu_free_range`) punches holes.
+
+*Example: [`objects`](../crates/zfs-dmu/examples/objects.rs) writes 4 KiB
+blocks at growing offsets and prints the tree growing:*
+
+```
+empty object                                 levels=1 blocks=0   max_offset=4096
+one block at offset 0                        levels=1 blocks=1   max_offset=4096
+one more block at 8 KiB (dnode has 3 bps)    levels=1 blocks=2   max_offset=12288
+a 4th block: needs an indirect level         levels=2 blocks=3   max_offset=16384
+block 1024: 2 levels reach 3 x 1024 blocks   levels=2 blocks=4   max_offset=4198400
+block 2M (8 GiB): a 3rd level, still sparse  levels=3 blocks=5   max_offset=8589938688
+after freeing the 8 GiB block                levels=3 blocks=4   max_offset=8589938688
+```
+
+**Block size.** A data block size is fixed per object once the object holds
+more than one block. Choose it for the access pattern: large for streaming,
+small for random updates of small records. A partial write of a block is a
+read-modify-write of that whole block. The ZPL starts each file with a small
+block and grows it while the file has a single block, up to `recordsize`.
+The DMU does not do that by itself. In this crate the default is 128 KiB,
+with `create_object_with` to choose another size. With compression on (the
+default, lz4), the unused tail of a block costs almost nothing on disk.
+
+**Object types** do not change how the DMU stores bytes. They tell ZFS:
+
+- whether the object is **metadata** (it gets an extra ditto copy under the
+  default `redundant_metadata=all`, and is accounted as metadata in the ARC);
+- how to **byteswap** it when a pool moves between little- and big-endian
+  hosts (as bytes, as `u64`s, or as a ZAP);
+- whether it is **encrypted** in an encrypted dataset.
+
+The legacy types are a fixed table (`dmu_ot[]` in `module/zfs/dmu.c`). The
+"new style" types (`DMU_OTN_*`: `UINT8_DATA`, `UINT64_METADATA`, `ZAP_DATA`,
+...) encode these three properties as bits, so a new consumer can describe its
+objects without touching that table. Prefer the new-style types.
+
+## 4. Object sets
+
+An **object set** (`objset_t`, on disk `objset_phys_t`) is a namespace of
+objects. Its main field is the **meta-dnode**: the dnode of a special object
+whose contents are the array of every other dnode in the set. Dnode `n` lives
+at offset `n × 512` of the meta-dnode's data, packed 32 to a 16 KiB block.
+Object 0 is that meta-dnode, and allocating an object means finding a free
+slot in this array. Since the meta-dnode is an ordinary object, it gets block
+trees, holes, checksums and copy-on-write like any other.
+
+The objset types are:
+
+| Type | Used for |
+|---|---|
+| `DMU_OST_META` | The **MOS** (Meta Object Set): one per pool, rooted in the uberblock. It holds the DSL's own objects: the dataset directory, properties, space maps, the snapshot lists. |
+| `DMU_OST_ZFS` | A ZFS filesystem (the ZPL interprets it) |
+| `DMU_OST_ZVOL` | A zvol |
+| `DMU_OST_OTHER` | Anything else. This crate creates only these, so that no ZPL or zvol code ever tries to interpret our objects. |
+
+The **DSL** (`dsl_dir`, `dsl_dataset`) ties objsets to names (`pool/a/b`),
+properties, quotas, snapshots and clones. A dataset's objset is reached
+through a block pointer stored in a MOS object. So the whole pool is still one
+Merkle tree: uberblock → MOS → dataset → objset → meta-dnode → dnode → blocks.
+
+**Hold versus own.** `dmu_objset_hold` takes a reference that keeps the objset
+alive, which is enough to read it. `dmu_objset_own` also gives exclusive
+ownership: only one owner at a time, the way a mounted filesystem owns its
+dataset. Writers own their objset. `Pool::open_objset` owns, and returns
+`EBUSY` if the objset is already owned.
+
+**Our root ZAP.** Every objset needs a well-known entry point, since object
+numbers are allocated dynamically. The ZPL uses its *master node*, always
+object 1, created when the objset is created. `Pool::create_objset` does the
+same: it passes a callback to `dmu_objset_create`, and in the creating
+transaction that callback claims object 1 as a ZAP (`zap_create_claim`).
+That object is `zfs_dmu::ROOT_ZAP`.
+
+*Example: [`inspect`](../crates/zfs-dmu/examples/inspect.rs) walks every
+object of an objset with `dmu_object_next` and prints its dnode, like a
+miniature `zdb -dd`.*
+
+## 5. dbufs and the ARC
+
+In memory, the DMU caches object blocks as **dbufs** (`dmu_buf_impl_t`, with
+the public part `dmu_buf_t`: object, offset, size, data pointer). A dbuf is
+the DMU's view of one block of one object. Its data comes from an **ARC**
+buffer, so two dbufs (for example the live dataset and a snapshot) can share
+the same cached block.
+
+- `dmu_buf_hold` / `dmu_bonus_hold` return a dbuf with a reference (a *hold*)
+  identified by a **tag** pointer. Every hold must be released with
+  `dmu_buf_rele` and the same tag. In debug builds, ZFS tracks holders by tag,
+  which finds leaks.
+- `dmu_read` and `dmu_write` are convenience wrappers that hold the dbufs
+  covering a range, copy, and release.
+- **Dirty records.** When a dbuf is modified in transaction group *T*, the DMU
+  does not overwrite the cached block. It attaches a *dirty record* for *T*
+  holding the new contents. One dbuf can carry dirty records for up to three
+  txgs at once (open, quiescing, syncing). This is how writers keep going
+  while an older txg is being written out.
+- `dmu_buf_will_dirty(db, tx)` must be called before modifying a held buffer
+  in place. That is how `Tx::write_bonus` updates the bonus buffer.
+
+The ARC evicts clean buffers under memory pressure, using its adaptive mix of
+recency and frequency. Dirty data cannot be evicted until it has synced, and
+the write throttle (next section) bounds how much of it can accumulate.
+
+## 6. Transactions and transaction groups
+
+This is the core of the DMU's design. *Examples:
+[`txg`](../crates/zfs-dmu/examples/txg.rs) and
+[`concurrency`](../crates/zfs-dmu/examples/concurrency.rs).*
+
+### Transaction groups (txgs)
+
+ZFS does not write each change as it happens. It batches every change into a
+**transaction group**, identified by an increasing 64-bit number. At any time
+there are up to three active txgs (`module/zfs/txg.c`):
+
+1. **open**: accepting new transactions;
+2. **quiescing**: closed to new transactions, waiting for the ones already
+   assigned to it to commit;
+3. **syncing**: being written to disk by the sync thread (`spa_sync`).
+
+A txg is closed when it is old enough (`zfs_txg_timeout`, 5 seconds by
+default), when it holds enough dirty data (`zfs_dirty_data_sync_percent` of
+`zfs_dirty_data_max`), or when someone waits for it (`txg_wait_synced`).
+Syncing a txg means: write every dirty block to a **new** location
+(copy-on-write), which changes the block pointers in the parents, so write the
+parents too, up to the MOS. It may take several passes, since allocating space
+dirties space maps, which are themselves objects. Finally a new uberblock is
+written. Once that uberblock is on disk, the txg is durable, and the pool on
+disk moved atomically from state *T-1* to state *T*.
+
+Because the old blocks are never overwritten, a crash at any moment leaves the
+pool at the last complete uberblock. ZFS has no fsck: there is nothing to
+repair, because the on-disk state is always consistent.
+
+### Transactions (`dmu_tx_t`)
+
+A transaction is the unit of atomicity a consumer sees. Every change belongs to
+exactly one transaction, and every transaction belongs to exactly one txg. The
+lifecycle (see the big comment above `dmu_tx_assign` in `include/sys/dmu.h`)
+is:
+
+```
+dmu_tx_create(os)
+    dmu_tx_hold_write(tx, obj, off, len)       ┐
+    dmu_tx_hold_free(tx, obj, off, len)        │  1. declare what you will
+    dmu_tx_hold_zap(tx, zapobj, add, name)     │     modify. Nothing is
+    dmu_tx_hold_bonus(tx, obj)                 ┘     modified yet.
+dmu_tx_assign(tx, DMU_TX_WAIT)                    2. join the open txg.
+    ── on error: dmu_tx_abort(tx); maybe retry       The only step that fails.
+dmu_object_alloc / dmu_write / zap_add / ...      3. modify.
+dmu_tx_commit(tx)                                 4. done; no rollback.
+```
+
+**Why declare up-front?** Once a transaction has modified something, it cannot
+fail, since there is no undo. So everything that can fail must happen before
+the first modification:
+
+- **Space.** From the holds, the DMU estimates the worst-case space the
+  transaction will consume: the data blocks, plus every indirect block up to
+  the dnode, plus the dnode block, plus some MOS overhead. If the pool (or a
+  quota) cannot cover it, `dmu_tx_assign` fails with `ENOSPC` or `EDQUOT`,
+  and the caller aborts cleanly.
+- **The write throttle.** The pool limits how much dirty data can wait in
+  memory (`zfs_dirty_data_max`, 10% of RAM by default). Past
+  `zfs_delay_min_dirty_percent` (60%) of that limit, `dmu_tx_assign` *delays*
+  new transactions in proportion to the excess, so writers slow down smoothly
+  to the speed of the disks instead of hitting a wall. At the limit it blocks.
+  With `DMU_TX_NOWAIT` it returns `ERESTART` instead, and the caller retries
+  later. That is `TxBuilder::try_assign`.
+- **Consistency of the accounting.** A modification outside the declared holds
+  breaks the space estimate. Debug builds of ZFS `VERIFY` this and panic. The
+  Rust `Tx` checks every operation against the holds and returns `EINVAL`
+  before calling into libzpool.
+
+`DMU_NEW_OBJECT` is used in holds for objects that do not exist yet:
+`dmu_tx_hold_bonus(tx, DMU_NEW_OBJECT)` reserves an object allocation, and
+`dmu_tx_hold_write(tx, DMU_NEW_OBJECT, off, len)` covers writes to objects
+created in the transaction. These are `hold_new_object` and
+`hold_new_object_write` in the Rust API.
+
+**Commit is not durability.** After `dmu_tx_commit`, the changes are visible to
+every reader at once, but they are in memory only. They become durable when
+the txg syncs. To know when, you can:
+
+- wait: `txg_wait_synced(dp, txg)`. That is `Tx::commit_sync`,
+  `Objset::wait_synced` and `Pool::sync`.
+- be called back: `dmu_tx_callback_register(tx, cb, arg)` runs `cb` when the
+  txg is on disk, or with an error if it never gets there. That is
+  `Tx::on_commit`. Lustre uses this to tell clients when their requests are
+  safe.
+
+The [`txg`](../crates/zfs-dmu/examples/txg.rs) example commits a change
+without waiting, then calls `abort()` on its own process before the txg syncs.
+After re-import, the synced change is there, the unsynced one is gone, and the
+pool is consistent. The ZPL closes this gap for `fsync` and `O_SYNC` with the
+**ZIL** (ZFS Intent Log), which logs individual operations to stable storage
+immediately and replays them after a crash. The DMU itself has no log, and this
+crate does not use the ZIL: durability is per txg.
+
+**Batching.** Many transactions share a txg, so their cost is amortised: the
+indirect blocks, dnode blocks and MOS updates are written once per txg, not
+once per transaction. In the `txg` example, 500 small transactions land in a
+single txg. The `concurrency` example runs 8 threads committing concurrently,
+and the DMU lets them proceed in parallel into the same txgs.
+
+**Keep transactions small.** A single hold covers at most `DMU_MAX_ACCESS`
+(64 MiB). Large operations, such as freeing a huge object, are split into
+several transactions (`dmu_free_long_range` does this). A free that releases
+more space than it consumes can be marked `dmu_tx_mark_netfree`, which lets it
+through even when the pool is almost full. That is how you can still delete
+files on a full pool. Lustre runs frees in their own transactions for this
+reason.
+
+## 7. Copy-on-write, snapshots and space
+
+*Example: [`snapshots`](../crates/zfs-dmu/examples/snapshots.rs).*
+
+Since ZFS never overwrites a live block, keeping an old version of the tree
+costs nothing more than keeping its root. A **snapshot** is exactly that: the
+DSL records the dataset's current objset block pointer as a read-only dataset
+(`pool/ds@snap`). Taking one is O(1).
+
+The question is when a block can be freed. Every block pointer carries its
+**birth txg**. When the live dataset frees or overwrites a block born *after*
+the most recent snapshot, nobody else can reference it, so it is freed at once.
+When the block is older, the most recent snapshot still references it, and it
+goes on that snapshot's **deadlist** instead. Destroying a snapshot walks the
+deadlists to find the blocks that no remaining snapshot needs. This birth-time
+scheme is why snapshots and clones are cheap, and why `zfs send -i` can find
+changed blocks quickly: it skips any subtree whose birth txg is older than the
+base snapshot.
+
+In the example, the first MiB of an 8 MiB object is overwritten after a
+snapshot. The live objset sees the new bytes, `data@v1` still reads the old
+ones, and both share the 7 untouched MiB.
+
+## 8. The ZAP
+
+*Examples: [`kv`](../crates/zfs-dmu/examples/kv.rs) and
+[`tree`](../crates/zfs-dmu/examples/tree.rs).*
+
+The **ZAP** (ZFS Attribute Processor, `module/zfs/zap*.c`) is a hash table
+stored in an object. It maps names (up to 255 bytes) to values: arrays of 1-,
+2-, 4- or 8-byte integers, at most 8 KiB in total. Nearly every name-to-thing
+mapping in ZFS is a ZAP: directories (name → object number), dataset
+properties, the child-dataset and snapshot lists in the MOS, the pool
+directory (object 1 of the MOS), the feature flags.
+
+It comes in two formats, and ZFS switches between them automatically:
+
+- **micro ZAP**: a single block of 64-byte entries, each a `u64` value plus a
+  name of up to 49 bytes. It is compact and fast, and most directories are
+  micro ZAPs.
+- **fat ZAP**: once an entry does not fit (a longer name, a value that is not
+  a single `u64`) or the block is full (128 KiB by default), the object is
+  converted to an extensible hash table: a pointer table indexed by hash
+  prefix, leaf blocks with chained entries, and a header block.
+
+The ZAP is built entirely on DMU primitives. Its updates take part in your
+transaction, and the `dmu_tx_hold_zap(tx, obj, add, name)` hold lets the DMU
+estimate how many ZAP blocks the operation could touch.
+
+In this crate, `Tx::zap_add_u64`, `zap_update_u64(s)`, `zap_update_bytes` and
+`zap_remove` write, while `Objset::zap_lookup_*`, `zap_count` and
+`zap_entries` (a `zap_cursor_t`, iterating in hash order) read. The `zap_directory` test inserts 2000
+entries plus a byte-string value, which forces the micro-to-fat upgrade.
+
+The `tree` example builds a small filesystem namespace: directories are ZAPs
+whose entries pack the child's object number with a type tag in the top bits,
+the same trick ZPL directory entries use (`ZFS_DIRENT_OBJ` /
+`ZFS_DIRENT_TYPE`).
+
+## 9. The bonus buffer
+
+*Examples: [`kv`](../crates/zfs-dmu/examples/kv.rs) (the value length lives in
+the bonus) and the `bonus_buffer` test.*
+
+The bonus buffer is a small byte area inside the dnode itself (up to 320 bytes
+with 512-byte dnodes). It is read together with the dnode, so it costs no extra
+I/O, which makes it the natural home for per-object metadata. The ZPL stores
+the inode there (`znode_phys_t`, nowadays as **system attributes**, a
+self-describing format managed by `module/zfs/sa.c`, which can overflow into a
+*spill block*). The DSL stores dataset and dir records there.
+
+You read it with `dmu_bonus_hold` and modify it in a transaction that holds
+`dmu_tx_hold_bonus`, after `dmu_buf_will_dirty`. Its length and type are
+chosen at allocation time (`dmu_object_alloc(..., bonus_type, bonus_len, tx)`).
+In this crate, `Tx::create_object_with(type, block_size, bonus_len)` sets them,
+`Tx::write_bonus` writes and `Objset::read_bonus` reads.
+
+## 10. How the ZPL, zvols and Lustre use the DMU
+
+Looking at real consumers is the best way to learn the idioms.
+
+- **ZPL** (`module/zfs/zfs_*.c`, `module/os/*/zfs/zfs_vnops*.c`): one object
+  per file or directory, metadata as system attributes in the bonus buffer,
+  directories as ZAPs, a *master node* ZAP at object 1 that points at the root
+  directory and other global objects, and the ZIL for synchronous semantics.
+  `zfs_write` is a good read: it declares holds, assigns with the throttle,
+  writes, updates the SA, logs to the ZIL, and commits.
+- **ZVOL** (`module/zfs/zvol.c`): one data object (object 1) holding the whole
+  block device, plus a ZAP for properties.
+- **Lustre's OSD-ZFS** (`lustre/osd-zfs` in the Lustre tree): a production
+  object store that uses the DMU directly, the closest thing to what this
+  repository does. Its idioms:
+  - a *declare* phase per operation (`osd_declare_write`, ...) that only adds
+    holds, then `dmu_tx_assign`, then the execution phase. That is the
+    `TxBuilder` / `Tx` split here.
+  - commit callbacks (`dmu_tx_callback_register`) to learn when a transaction
+    is durable, and `txg_wait_callbacks` before teardown. `Objset`'s `Drop`
+    does the same.
+  - ZAPs everywhere, for its object index and directories.
+  - object destruction in separate `netfree` transactions.
+
+## 11. Running kernel code in userspace: libzpool
+
+The DMU is kernel code, but OpenZFS also builds it as a userspace library,
+**libzpool**. It is the same `module/zfs/*.c` compiled against a small
+emulation of kernel services (`lib/libzpool/kernel.c`,
+`include/sys/zfs_context.h`): threads are pthreads, `kmem_alloc` is
+`umem`/malloc, taskqs are thread pools, and vdevs are files or block devices
+opened with `open(2)`. That is how `ztest` (the ZFS stress test), `zdb` and
+`zhack` work. They manipulate real pools with no kernel module.
+
+This repository links libzpool, so a Rust process gets a complete ZFS stack:
+SPA, ZIO, ARC, DMU, DSL and ZAP. There is no ZPL, so no POSIX layer. In
+practice:
+
+- `kernel_init(SPA_MODE_READ | SPA_MODE_WRITE)` boots the stack: the ARC,
+  taskqs, the txg threads, and so on. It runs once per process; `zfs_dmu::init`
+  does it, and every constructor calls `init` first. Before booting,
+  `spa_config_path` is pointed at a path that cannot exist, so the process
+  never reads or writes `/etc/zfs/zpool.cache`. Pools are created with
+  `cachefile=none` and found again by scanning directories.
+- Pools are created with `spa_create` from an nvlist describing the vdev tree.
+  They are imported with `zpool_find_config` (label scanning, the same code as
+  `zpool import -d`) followed by `spa_import`. libzpool's stock
+  `pool_active` callback asks the kernel (`/dev/zfs`) whether a pool is in use
+  and fails when no module is loaded, so this crate wraps it: with no module,
+  nothing can be active.
+- Pools are exported on drop (`spa_export`), which syncs everything and marks
+  the labels exported. The pools are ordinary ZFS pools: `zdb -e -p <dir>`
+  reads them, and the kernel can import them (`zpool import -d <dir>`) once no
+  process has them open.
+
+Limits:
+
+- **No stable ABI.** libzpool's interface changes between OpenZFS releases. The
+  bindings are generated at build time against the headers found through
+  `pkg-config`, and the flake pins one version (2.4.5).
+- **`abort()` on misuse.** libzpool keeps the kernel's `VERIFY`s. A violated
+  invariant aborts the whole process. The safe API validates arguments to
+  avoid this.
+- **One process per pool.** Nothing prevents two processes, or a process and
+  the kernel module, from importing the same pool at once, and doing so
+  corrupts it. Multi-modifier protection (MMP) exists for shared storage but is
+  off by default.
+- **One libzpool per process.** It holds global state, and pool names share one
+  namespace per process.
+- **No root needed.** File vdevs only need normal file permissions. The test
+  suite runs inside the Nix build sandbox as an unprivileged user.
+
+## 12. The DMU API, and its Rust mapping
+
+| C (libzpool) | Rust (`zfs-dmu`) | Notes |
+|---|---|---|
+| `kernel_init` | `zfs_dmu::init()` | Once per process, implicit |
+| `spa_create` | `Pool::create`, `Pool::create_with_layout` | vdev nvlist built for you; `cachefile=none` |
+| `zpool_find_config` + `spa_import` | `Pool::import(name, &[dir])` | Scans directories for labels; refuses destroyed pools |
+| `spa_export` / `spa_destroy` | `Pool::export` / `Pool::destroy`; export on `Drop` | |
+| `txg_wait_synced(spa_get_dsl(spa), 0)` | `Pool::sync`, `Objset::sync` | |
+| `dmu_objset_create(DMU_OST_OTHER)` | `Pool::create_objset` | Also claims object 1 as the root ZAP |
+| `dmu_objset_own` / `dmu_objset_disown` | `Pool::open_objset(_readonly)` / `Drop for Objset` | Drop waits for commit callbacks first |
+| `dmu_objset_snapshot_one` | `Pool::snapshot` | Open with `open_objset_readonly("ds@snap")` |
+| `dsl_destroy_head` / `dsl_destroy_snapshot` | `Pool::destroy_objset` / `destroy_snapshot` | |
+| `dmu_tx_create` + `dmu_tx_hold_*` | `Objset::tx()` → `TxBuilder::hold_*` | Holds are recorded for checking |
+| `dmu_tx_abort` | `Drop for TxBuilder` | Always safe before assign |
+| `dmu_tx_assign(WAIT / NOWAIT)` | `TxBuilder::assign` / `try_assign` | Returns a `Tx` |
+| `dmu_object_alloc` | `Tx::create_object(_with)` | Needs `hold_new_object` |
+| `zap_create` | `Tx::create_zap` | Needs `hold_new_zap` |
+| `dmu_write` | `Tx::write` | Checked against write holds |
+| `dmu_free_range` / `dmu_object_free` | `Tx::free_range` / `Tx::free_object` | Checked against free holds |
+| `dmu_bonus_hold` + `dmu_buf_will_dirty` | `Tx::write_bonus`, `Objset::read_bonus` | |
+| `zap_add` / `zap_update` / `zap_remove` | `Tx::zap_add_u64`, `zap_update_*`, `zap_remove` | Checked against ZAP holds |
+| `zap_lookup` / `zap_length` / `zap_count` / `zap_cursor_*` | `Objset::zap_lookup_*`, `zap_value_info`, `zap_count`, `zap_entries` | |
+| `dmu_tx_callback_register` | `Tx::on_commit` | Runs on a sync thread |
+| `dmu_tx_commit` | `Tx::commit`, `Tx::commit_sync`, `Drop for Tx` | An assigned tx always commits |
+| `dmu_read` | `Objset::read`, `read_vec` | Holes read as zeroes |
+| `dmu_object_info` | `Objset::object_info` → `ObjectInfo` | |
+| `dmu_object_next` | `Objset::objects()` | On-disk state: sync first |
+
+Lifetimes encode the ownership rules: a `Tx` cannot outlive its `Objset`, and
+an `Objset` cannot outlive its `Pool`, so a pool cannot be exported while an
+objset is open. `Pool` and `Objset` are `Send + Sync` because the DMU is
+designed for concurrent use. `Tx` is `Send` but not `Sync`.
+
+Everything else in libzpool is reachable through `zfs_dmu::sys` (the raw
+bindings).
+
+## 13. Pitfalls
+
+- **Declare everything.** Every byte you write and every ZAP you touch needs a
+  hold. The Rust API returns `EINVAL` when a hold is missing. In C you corrupt
+  the space accounting or hit a `VERIFY`.
+- **Assigned means committed.** There is no rollback after `dmu_tx_assign`.
+  Validate everything (the existence of a key, sizes) *before* assigning, or
+  make the operation idempotent.
+- **Commit ≠ durable.** Use `commit_sync`, `wait_synced` or `on_commit` when it
+  matters. A crash loses the open and quiescing txgs.
+- **Block size matters.** Random small writes into 128 KiB blocks turn into
+  read-modify-write of whole blocks. Pick the block size per object.
+- **Big frees take several transactions.** Free in ranges below
+  `MAX_ACCESS`, in `netfree` transactions.
+- **Object numbers are reused.** After `free_object`, a later allocation can
+  return the same number. Keep references in ZAPs consistent within the same
+  transaction, as the `kv` and `tree` examples do.
+- **`objects()` reads synced state.** Objects allocated in a txg that has not
+  synced may be missing from the iteration.
+
+## 14. Further reading
+
+- *ZFS On-Disk Specification* (Sun Microsystems, 2006). It predates many
+  features but still describes dnodes, block pointers, the MOS and the ZAP
+  accurately.
+- `include/sys/dmu.h`: the DMU's public interface, with the best comments in
+  the tree, especially the one above `dmu_tx_assign`.
+- `module/zfs/dmu_tx.c`, `module/zfs/txg.c`, `module/zfs/dsl_pool.c` (the
+  write throttle) and `module/zfs/spa.c` (`spa_sync`).
+- `cmd/ztest.c`: the canonical libzpool program, which exercises every DMU
+  interface.
+- Matt Ahrens, *"ZFS write throttle"* blog posts and the comments in
+  `dsl_pool.c`.
+- Lustre `lustre/osd-zfs/`: a production DMU consumer outside ZFS itself.

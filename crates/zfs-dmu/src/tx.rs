@@ -1,0 +1,678 @@
+//! DMU transactions.
+//!
+//! Every modification of an objset happens inside a transaction (`dmu_tx_t`),
+//! in three steps:
+//!
+//! 1. **Declare** ([`TxBuilder`]): say up-front which objects and byte
+//!    ranges the transaction may touch (`dmu_tx_hold_*`). The DMU uses this
+//!    to reserve space and to apply the write throttle *before* anything is
+//!    modified, because a transaction that has started modifying cannot fail.
+//! 2. **Assign** ([`TxBuilder::assign`]): attach the transaction to the
+//!    currently open transaction group (txg), waiting if it is full. This is
+//!    the only step that can fail (`ENOSPC`, `EDQUOT`, pool suspended...).
+//! 3. **Modify, then commit** ([`Tx`]): perform the declared modifications,
+//!    then `dmu_tx_commit`. There is no rollback: an assigned transaction
+//!    always commits, and its changes become durable when its txg syncs.
+//!
+//! Modifying something that was not declared corrupts the DMU's accounting
+//! (and trips `VERIFY`s that abort the process), so [`Tx`] checks every
+//! operation against the holds declared on the builder and returns `EINVAL`
+//! instead.
+
+use std::ffi::CString;
+use std::os::raw::{c_int, c_void};
+use std::ptr::{self, NonNull};
+
+use zfs_dmu_sys as sys;
+
+use crate::error::{check, Error, Result};
+use crate::objset::{tag_ptr, zap_key, Objset};
+use crate::types::ObjectType;
+
+/// "Until the end of the object", for [`TxBuilder::hold_free`] and
+/// [`Tx::free_range`].
+pub const OBJECT_END: u64 = sys::DMU_OBJECT_END;
+
+/// Default data block size of objects created by [`Tx::create_object`]:
+/// 128 KiB, the default `recordsize` of a ZFS filesystem.
+pub const DEFAULT_BLOCK_SIZE: u32 = 128 * 1024;
+
+/// Largest bonus buffer for an object with a regular 512-byte dnode
+/// (`DN_OLD_MAX_BONUSLEN`).
+pub const MAX_BONUS_LEN: u16 = 320;
+
+/// Largest range a single write hold may cover (`DMU_MAX_ACCESS`, 64 MiB).
+pub const MAX_ACCESS: u64 = sys::DMU_MAX_ACCESS as u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Existing(u64),
+    New,
+}
+
+#[derive(Debug, Clone)]
+enum Hold {
+    Write {
+        target: Target,
+        offset: u64,
+        len: u64,
+    },
+    Bonus(Target),
+    Free {
+        object: u64,
+        offset: u64,
+        len: u64,
+    },
+    Zap {
+        target: Target,
+        add: bool,
+    },
+}
+
+fn covers(h_off: u64, h_len: u64, off: u64, len: u64) -> bool {
+    let h_end = if h_len == OBJECT_END {
+        u64::MAX
+    } else {
+        h_off.saturating_add(h_len)
+    };
+    let end = if len == OBJECT_END {
+        u64::MAX
+    } else {
+        off.saturating_add(len)
+    };
+    off >= h_off && end <= h_end
+}
+
+/// A transaction being declared. Created with [`Objset::tx`].
+///
+/// Dropping it without calling [`TxBuilder::assign`] aborts the transaction
+/// (`dmu_tx_abort`), which is always safe since nothing was modified yet.
+pub struct TxBuilder<'os> {
+    os: &'os Objset<'os>,
+    tx: NonNull<sys::dmu_tx_t>,
+    holds: Vec<Hold>,
+    new_objects: u32,
+    error: Option<Error>,
+    netfree: bool,
+}
+
+impl<'os> TxBuilder<'os> {
+    pub(crate) fn new(os: &'os Objset<'os>) -> Self {
+        let tx = unsafe { sys::dmu_tx_create(os.raw()) };
+        TxBuilder {
+            os,
+            tx: NonNull::new(tx).expect("dmu_tx_create returned NULL"),
+            holds: Vec::new(),
+            new_objects: 0,
+            error: None,
+            netfree: false,
+        }
+    }
+
+    fn fail(&mut self, e: Error) {
+        if self.error.is_none() {
+            self.error = Some(e);
+        }
+    }
+
+    /// Declare a write of `len` bytes at `offset` of an existing `object`.
+    ///
+    /// `len` is limited to [`MAX_ACCESS`]; declare several holds for bigger
+    /// writes (or split them over several transactions).
+    pub fn hold_write(&mut self, object: u64, offset: u64, len: u64) -> &mut Self {
+        self.hold_write_target(Target::Existing(object), offset, len)
+    }
+
+    fn hold_write_target(&mut self, target: Target, offset: u64, len: u64) -> &mut Self {
+        if len > MAX_ACCESS {
+            self.fail(Error::invalid(
+                "dmu_tx_hold_write",
+                format!("a single write hold is limited to {MAX_ACCESS} bytes"),
+            ));
+            return self;
+        }
+        if offset.checked_add(len).is_none() {
+            self.fail(Error::invalid(
+                "dmu_tx_hold_write",
+                "offset + len overflows",
+            ));
+            return self;
+        }
+        let obj = match target {
+            Target::Existing(o) => o,
+            Target::New => sys::DMU_NEW_OBJECT,
+        };
+        unsafe { sys::dmu_tx_hold_write(self.tx.as_ptr(), obj, offset, len as c_int) };
+        self.holds.push(Hold::Write {
+            target,
+            offset,
+            len,
+        });
+        self
+    }
+
+    /// Declare a modification of the bonus buffer of an existing `object`.
+    pub fn hold_bonus(&mut self, object: u64) -> &mut Self {
+        unsafe { sys::dmu_tx_hold_bonus(self.tx.as_ptr(), object) };
+        self.holds.push(Hold::Bonus(Target::Existing(object)));
+        self
+    }
+
+    /// Declare that `len` bytes at `offset` of `object` will be freed
+    /// (punched into a hole). Use `0, OBJECT_END` to free the whole object
+    /// with [`Tx::free_object`].
+    pub fn hold_free(&mut self, object: u64, offset: u64, len: u64) -> &mut Self {
+        unsafe { sys::dmu_tx_hold_free(self.tx.as_ptr(), object, offset, len) };
+        self.holds.push(Hold::Free {
+            object,
+            offset,
+            len,
+        });
+        self
+    }
+
+    /// Declare a modification of the ZAP `object`: `add` is true when entries
+    /// may be added (or updated), false when they are only removed. `name`
+    /// is an optional hint of the key that will be touched, which lets the
+    /// DMU reserve less space.
+    pub fn hold_zap(&mut self, object: u64, add: bool, name: Option<&str>) -> &mut Self {
+        self.hold_zap_target(Target::Existing(object), add, name)
+    }
+
+    fn hold_zap_target(&mut self, target: Target, add: bool, name: Option<&str>) -> &mut Self {
+        let key = match name.map(|n| zap_key("dmu_tx_hold_zap", n)).transpose() {
+            Ok(k) => k,
+            Err(e) => {
+                self.fail(e);
+                return self;
+            }
+        };
+        let obj = match target {
+            Target::Existing(o) => o,
+            Target::New => sys::DMU_NEW_OBJECT,
+        };
+        unsafe {
+            sys::dmu_tx_hold_zap(
+                self.tx.as_ptr(),
+                obj,
+                add as c_int,
+                key.as_ref().map_or(ptr::null(), |k: &CString| k.as_ptr()),
+            )
+        };
+        self.holds.push(Hold::Zap { target, add });
+        self
+    }
+
+    /// Reserve the allocation of one new object (and its bonus buffer). Each
+    /// [`Tx::create_object`] consumes one reservation.
+    pub fn hold_new_object(&mut self) -> &mut Self {
+        unsafe { sys::dmu_tx_hold_bonus(self.tx.as_ptr(), sys::DMU_NEW_OBJECT) };
+        self.holds.push(Hold::Bonus(Target::New));
+        self.new_objects += 1;
+        self
+    }
+
+    /// Declare a write of `len` bytes at `offset` in objects created by this
+    /// transaction.
+    pub fn hold_new_object_write(&mut self, offset: u64, len: u64) -> &mut Self {
+        self.hold_write_target(Target::New, offset, len)
+    }
+
+    /// Reserve the creation of one new ZAP object, to which entries will be
+    /// added in this transaction. Each [`Tx::create_zap`] consumes one
+    /// reservation.
+    pub fn hold_new_zap(&mut self) -> &mut Self {
+        self.hold_zap_target(Target::New, true, None);
+        self.new_objects += 1;
+        self
+    }
+
+    /// Mark the transaction as one that frees more space than it uses
+    /// (`dmu_tx_mark_netfree`), so it can be assigned even when the pool is
+    /// almost full. Only do this for transactions that only free.
+    pub fn mark_netfree(&mut self) -> &mut Self {
+        unsafe { sys::dmu_tx_mark_netfree(self.tx.as_ptr()) };
+        self.netfree = true;
+        self
+    }
+
+    /// Assign the transaction to the open txg, waiting for room if needed
+    /// (`dmu_tx_assign(tx, DMU_TX_WAIT)`).
+    pub fn assign(self) -> Result<Tx<'os>> {
+        self.assign_with(sys::DMU_TX_WAIT)
+    }
+
+    /// Assign the transaction only if that can be done without waiting
+    /// (`DMU_TX_NOWAIT`). Fails with `ERESTART` (85) when the txg is full or
+    /// the write throttle kicks in; the caller is expected to retry later.
+    pub fn try_assign(self) -> Result<Tx<'os>> {
+        self.assign_with(sys::DMU_TX_NOWAIT)
+    }
+
+    fn assign_with(mut self, flags: sys::dmu_tx_flag_t) -> Result<Tx<'os>> {
+        if let Some(e) = self.error.take() {
+            return Err(e); // Drop aborts.
+        }
+        if self.os.is_readonly() {
+            return Err(Error::from_errno("dmu_tx_assign", 30 /* EROFS */));
+        }
+        check("dmu_tx_assign", unsafe {
+            sys::dmu_tx_assign(self.tx.as_ptr(), flags)
+        })?;
+        let me = std::mem::ManuallyDrop::new(self);
+        Ok(Tx {
+            os: me.os,
+            tx: me.tx,
+            holds: unsafe { ptr::read(&me.holds) },
+            new_objects_left: me.new_objects,
+            created: Vec::new(),
+            created_zaps: Vec::new(),
+            committed: false,
+        })
+    }
+}
+
+impl Drop for TxBuilder<'_> {
+    fn drop(&mut self) {
+        unsafe { sys::dmu_tx_abort(self.tx.as_ptr()) };
+    }
+}
+
+/// An assigned transaction. Obtained from [`TxBuilder::assign`].
+///
+/// Every method checks that the operation was declared on the builder.
+/// Dropping a `Tx` commits it: an assigned transaction cannot be rolled back.
+pub struct Tx<'os> {
+    os: &'os Objset<'os>,
+    tx: NonNull<sys::dmu_tx_t>,
+    holds: Vec<Hold>,
+    new_objects_left: u32,
+    created: Vec<u64>,
+    created_zaps: Vec<u64>,
+    committed: bool,
+}
+
+// A transaction can be committed from another thread than the one that
+// created it, but must not be used from two threads at once.
+unsafe impl Send for Tx<'_> {}
+
+impl<'os> Tx<'os> {
+    /// The transaction group this transaction belongs to. Its changes are on
+    /// disk once [`Objset::wait_synced`] of that txg returns.
+    pub fn txg(&self) -> u64 {
+        unsafe { sys::dmu_tx_get_txg(self.tx.as_ptr()) }
+    }
+
+    fn target_ok(&self, object: u64, t: Target) -> bool {
+        match t {
+            Target::Existing(o) => o == object,
+            Target::New => self.created.contains(&object),
+        }
+    }
+
+    fn require(&self, op: &'static str, ok: bool, what: impl FnOnce() -> String) -> Result<()> {
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::invalid(
+                op,
+                format!("not declared on the TxBuilder: {}", what()),
+            ))
+        }
+    }
+
+    fn take_new_object(&mut self, op: &'static str) -> Result<()> {
+        if self.new_objects_left == 0 {
+            return Err(Error::invalid(
+                op,
+                "no new object reserved (TxBuilder::hold_new_object / hold_new_zap)",
+            ));
+        }
+        self.new_objects_left -= 1;
+        Ok(())
+    }
+
+    /// Allocate a new object of type `ty`, with [`DEFAULT_BLOCK_SIZE`] blocks
+    /// and no bonus buffer. Returns its object number.
+    pub fn create_object(&mut self, ty: ObjectType) -> Result<u64> {
+        self.create_object_with(ty, DEFAULT_BLOCK_SIZE, 0)
+    }
+
+    /// Allocate a new object of type `ty`, choosing its data block size (a
+    /// power of two between 512 B and 16 MiB) and the size of its bonus
+    /// buffer (at most [`MAX_BONUS_LEN`]).
+    pub fn create_object_with(
+        &mut self,
+        ty: ObjectType,
+        block_size: u32,
+        bonus_len: u16,
+    ) -> Result<u64> {
+        const OP: &str = "dmu_object_alloc";
+        ty.validate_alloc(OP)?;
+        if !block_size.is_power_of_two()
+            || !(sys::SPA_MINBLOCKSIZE..=sys::SPA_MAXBLOCKSIZE).contains(&block_size)
+        {
+            return Err(Error::invalid(
+                OP,
+                format!("invalid block size {block_size}"),
+            ));
+        }
+        if bonus_len > MAX_BONUS_LEN {
+            return Err(Error::invalid(
+                OP,
+                format!("bonus buffer larger than {MAX_BONUS_LEN}"),
+            ));
+        }
+        self.take_new_object(OP)?;
+        let bonus_type = if bonus_len == 0 {
+            ObjectType::NONE
+        } else {
+            ObjectType::UINT8_METADATA
+        };
+        let obj = unsafe {
+            sys::dmu_object_alloc(
+                self.os.raw(),
+                ty.0,
+                block_size as c_int,
+                bonus_type.0,
+                bonus_len as c_int,
+                self.tx.as_ptr(),
+            )
+        };
+        self.created.push(obj);
+        Ok(obj)
+    }
+
+    /// Create a new, empty ZAP object (a "micro ZAP", upgraded to a "fat
+    /// ZAP" automatically as it grows). Returns its object number.
+    pub fn create_zap(&mut self, ty: ObjectType) -> Result<u64> {
+        const OP: &str = "zap_create";
+        if !ty.is_zap() {
+            return Err(Error::invalid(OP, format!("{ty:?} is not a ZAP type")));
+        }
+        self.take_new_object(OP)?;
+        let obj =
+            unsafe { sys::zap_create(self.os.raw(), ty.0, sys::DMU_OT_NONE, 0, self.tx.as_ptr()) };
+        self.created.push(obj);
+        self.created_zaps.push(obj);
+        Ok(obj)
+    }
+
+    /// Write `data` at `offset` of `object`.
+    pub fn write(&mut self, object: u64, offset: u64, data: &[u8]) -> Result<()> {
+        let len = data.len() as u64;
+        let ok = self.holds.iter().any(|h| match *h {
+            Hold::Write {
+                target,
+                offset: ho,
+                len: hl,
+            } => self.target_ok(object, target) && covers(ho, hl, offset, len),
+            _ => false,
+        });
+        self.require("dmu_write", ok, || {
+            format!("write of {len} bytes at {offset} in object {object}")
+        })?;
+        unsafe {
+            sys::dmu_write(
+                self.os.raw(),
+                object,
+                offset,
+                len,
+                data.as_ptr() as *const c_void,
+                self.tx.as_ptr(),
+                0,
+            )
+        };
+        Ok(())
+    }
+
+    /// Replace the beginning of the bonus buffer of `object` with `data`.
+    pub fn write_bonus(&mut self, object: u64, data: &[u8]) -> Result<()> {
+        const OP: &str = "dmu_bonus_hold";
+        let ok = self
+            .holds
+            .iter()
+            .any(|h| matches!(*h, Hold::Bonus(t) if self.target_ok(object, t)));
+        self.require(OP, ok, || format!("bonus of object {object}"))?;
+        let tag = 0u8;
+        let mut db = ptr::null_mut();
+        check(OP, unsafe {
+            sys::dmu_bonus_hold(self.os.raw(), object, tag_ptr(&tag), &mut db)
+        })?;
+        let res = unsafe {
+            let size = (*db).db_size as usize;
+            if data.len() > size {
+                Err(Error::invalid(
+                    OP,
+                    format!(
+                        "bonus buffer of object {object} is {size} bytes, got {}",
+                        data.len()
+                    ),
+                ))
+            } else {
+                sys::dmu_buf_will_dirty(db, self.tx.as_ptr());
+                ptr::copy_nonoverlapping(data.as_ptr(), (*db).db_data as *mut u8, data.len());
+                Ok(())
+            }
+        };
+        unsafe { sys::dmu_buf_rele(db, tag_ptr(&tag)) };
+        res
+    }
+
+    fn free_declared(&self, object: u64, offset: u64, len: u64) -> bool {
+        self.holds.iter().any(|h| match *h {
+            Hold::Free {
+                object: o,
+                offset: ho,
+                len: hl,
+            } => o == object && covers(ho, hl, offset, len),
+            _ => false,
+        })
+    }
+
+    /// Free `len` bytes at `offset` of `object` (they read back as zeroes).
+    pub fn free_range(&mut self, object: u64, offset: u64, len: u64) -> Result<()> {
+        self.require(
+            "dmu_free_range",
+            self.free_declared(object, offset, len),
+            || format!("free of {len} bytes at {offset} in object {object}"),
+        )?;
+        check("dmu_free_range", unsafe {
+            sys::dmu_free_range(self.os.raw(), object, offset, len, self.tx.as_ptr())
+        })
+    }
+
+    /// Free `object` entirely. Needs `hold_free(object, 0, OBJECT_END)`.
+    pub fn free_object(&mut self, object: u64) -> Result<()> {
+        self.require(
+            "dmu_object_free",
+            self.free_declared(object, 0, OBJECT_END),
+            || format!("free of the whole object {object}"),
+        )?;
+        check("dmu_object_free", unsafe {
+            sys::dmu_object_free(self.os.raw(), object, self.tx.as_ptr())
+        })
+    }
+
+    fn zap_declared(&self, zap: u64, adding: bool) -> bool {
+        self.holds.iter().any(|h| match *h {
+            Hold::Zap { target, add } => (add || !adding) && self.target_ok(zap, target),
+            _ => false,
+        }) && (!self.created.contains(&zap) || self.created_zaps.contains(&zap))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn zap_write(
+        &mut self,
+        op: &'static str,
+        zap: u64,
+        name: &str,
+        int_size: c_int,
+        num: u64,
+        val: *const c_void,
+        update: bool,
+    ) -> Result<()> {
+        let key = zap_key(op, name)?;
+        self.require(op, self.zap_declared(zap, true), || {
+            format!("adding to ZAP {zap}")
+        })?;
+        let rc = unsafe {
+            if update {
+                sys::zap_update(
+                    self.os.raw(),
+                    zap,
+                    key.as_ptr(),
+                    int_size,
+                    num,
+                    val,
+                    self.tx.as_ptr(),
+                )
+            } else {
+                sys::zap_add(
+                    self.os.raw(),
+                    zap,
+                    key.as_ptr(),
+                    int_size,
+                    num,
+                    val,
+                    self.tx.as_ptr(),
+                )
+            }
+        };
+        check(op, rc)
+    }
+
+    /// Add `name -> value` to the ZAP `zap`. Fails with `EEXIST` if `name` is
+    /// already there.
+    pub fn zap_add_u64(&mut self, zap: u64, name: &str, value: u64) -> Result<()> {
+        self.zap_write(
+            "zap_add",
+            zap,
+            name,
+            8,
+            1,
+            &value as *const u64 as *const c_void,
+            false,
+        )
+    }
+
+    /// Set `name -> value` in the ZAP `zap`, replacing any previous value.
+    pub fn zap_update_u64(&mut self, zap: u64, name: &str, value: u64) -> Result<()> {
+        self.zap_write(
+            "zap_update",
+            zap,
+            name,
+            8,
+            1,
+            &value as *const u64 as *const c_void,
+            true,
+        )
+    }
+
+    /// Set `name -> values` (an array of `u64`) in the ZAP `zap`.
+    pub fn zap_update_u64s(&mut self, zap: u64, name: &str, values: &[u64]) -> Result<()> {
+        if values.is_empty() {
+            return Err(Error::invalid("zap_update", "empty value"));
+        }
+        self.zap_write(
+            "zap_update",
+            zap,
+            name,
+            8,
+            values.len() as u64,
+            values.as_ptr() as *const c_void,
+            true,
+        )
+    }
+
+    /// Set `name -> bytes` in the ZAP `zap`. ZAP values are meant to be
+    /// small (at most 8 KiB, `ZAP_MAXVALUELEN`); store anything bigger in an
+    /// object of its own and put its object number in the ZAP.
+    pub fn zap_update_bytes(&mut self, zap: u64, name: &str, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Err(Error::invalid("zap_update", "empty value"));
+        }
+        if bytes.len() > sys::ZAP_MAXVALUELEN as usize {
+            return Err(
+                Error::from_errno("zap_update", crate::error::libc_errno::EOVERFLOW).with_detail(
+                    format!("ZAP values are limited to {} bytes", sys::ZAP_MAXVALUELEN),
+                ),
+            );
+        }
+        self.zap_write(
+            "zap_update",
+            zap,
+            name,
+            1,
+            bytes.len() as u64,
+            bytes.as_ptr() as *const c_void,
+            true,
+        )
+    }
+
+    /// Remove `name` from the ZAP `zap`. Fails with `ENOENT` if it is absent.
+    pub fn zap_remove(&mut self, zap: u64, name: &str) -> Result<()> {
+        let key = zap_key("zap_remove", name)?;
+        self.require("zap_remove", self.zap_declared(zap, false), || {
+            format!("removing from ZAP {zap}")
+        })?;
+        check("zap_remove", unsafe {
+            sys::zap_remove(self.os.raw(), zap, key.as_ptr(), self.tx.as_ptr())
+        })
+    }
+
+    /// Run `f` once the transaction's txg is on disk (with `Ok(())`), or if
+    /// it never makes it (with the error, typically `ECANCELED`).
+    ///
+    /// The callback runs on a ZFS sync thread: keep it short and never call
+    /// back into this crate from it.
+    pub fn on_commit<F>(&mut self, f: F)
+    where
+        F: FnOnce(Result<()>) + Send + 'static,
+    {
+        let boxed: Box<Box<dyn FnOnce(Result<()>) + Send>> = Box::new(Box::new(f));
+        unsafe {
+            sys::dmu_tx_callback_register(
+                self.tx.as_ptr(),
+                Some(commit_trampoline),
+                Box::into_raw(boxed) as *mut c_void,
+            )
+        };
+    }
+
+    /// Commit the transaction and return its txg. The changes are visible to
+    /// readers immediately, and durable once the txg syncs.
+    pub fn commit(mut self) -> u64 {
+        let txg = self.txg();
+        self.committed = true;
+        unsafe { sys::dmu_tx_commit(self.tx.as_ptr()) };
+        txg
+    }
+
+    /// Commit the transaction and wait until it is on disk.
+    pub fn commit_sync(self) -> u64 {
+        let os = self.os;
+        let txg = self.commit();
+        os.wait_synced(txg);
+        txg
+    }
+}
+
+impl Drop for Tx<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            unsafe { sys::dmu_tx_commit(self.tx.as_ptr()) };
+        }
+    }
+}
+
+unsafe extern "C" fn commit_trampoline(data: *mut c_void, error: c_int) {
+    let f: Box<Box<dyn FnOnce(Result<()>) + Send>> = Box::from_raw(data as *mut _);
+    let res = if error == 0 {
+        Ok(())
+    } else {
+        Err(Error::from_errno("dmu_tx commit", error))
+    };
+    // Never unwind into C.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(res)));
+}

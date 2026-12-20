@@ -1,0 +1,97 @@
+use std::env;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-env-changed=ZFS_DMU_SYS_INCLUDE_DIR");
+
+    // libzfs.pc ships the include paths (-I…/libzfs -I…/libspl) that libzpool
+    // consumers need. It also tells us where the shared libraries live.
+    let zfs = pkg_config::Config::new()
+        .atleast_version("2.2")
+        .cargo_metadata(false)
+        .probe("libzfs")
+        .expect(
+            "could not find OpenZFS >= 2.2 through pkg-config (libzfs.pc). \
+             Use `nix develop`, or install the OpenZFS userspace development files.",
+        );
+
+    // The libzpool headers pull in <rpc/xdr.h>, which lives in libtirpc on
+    // modern glibc. It is optional: older distributions still ship it in libc.
+    let tirpc = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("libtirpc")
+        .ok();
+
+    for p in &zfs.link_paths {
+        println!("cargo:rustc-link-search=native={}", p.display());
+    }
+    // libzpool contains the DMU, SPA, ZAP, ... plus libzutil (pool discovery)
+    // and the userspace kernel emulation. Do *not* also link libzfs: it carries
+    // its own copy of libzutil.
+    println!("cargo:rustc-link-lib=dylib=zpool");
+    println!("cargo:rustc-link-lib=dylib=nvpair");
+
+    let mut include_paths: Vec<PathBuf> = zfs.include_paths.clone();
+    if let Some(t) = &tirpc {
+        include_paths.extend(t.include_paths.iter().cloned());
+    }
+    if let Ok(extra) = env::var("ZFS_DMU_SYS_INCLUDE_DIR") {
+        include_paths.extend(env::split_paths(&extra));
+    }
+    for p in &include_paths {
+        println!("cargo:include={}", p.display());
+    }
+
+    let bindings = bindgen::Builder::default()
+        .header("wrapper.h")
+        .clang_args(include_paths.iter().map(|p| format!("-I{}", p.display())))
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        // Userspace kernel emulation.
+        .allowlist_function("kernel_(init|fini)")
+        .allowlist_type("spa_mode(_t)?")
+        .allowlist_var("SPA_MODE_.*")
+        // SPA: pools.
+        .allowlist_function("spa_(create|open|close|export|import|destroy|lookup|name|guid|get_dsl|last_synced_txg|first_txg|version|freeze|sync_allpools)")
+        .allowlist_var("SPA_(MINDEVSIZE|MINBLOCKSIZE|MAXBLOCKSIZE|OLD_MAXBLOCKSIZE|VERSION)")
+        // Pool discovery (libzutil, bundled in libzpool).
+        .allowlist_function("zpool_(find_config|search_import|read_label)")
+        .allowlist_function("libpc_error_description")
+        .allowlist_type("importargs_t|libpc_handle_t|pool_config_ops_t")
+        .allowlist_var("libzpool_config_ops")
+        .allowlist_var("ZFS_IMPORT_.*")
+        // DSL: destroying datasets.
+        .allowlist_function("dsl_destroy_(head|snapshot)")
+        // TXG.
+        .allowlist_function("txg_wait_(synced|open|callbacks)")
+        // DMU proper.
+        .allowlist_function("dmu_.*")
+        .allowlist_type("dmu_.*")
+        .allowlist_var("DMU_.*")
+        // (-1ULL) macros: bindgen types them as i32, we redefine them as u64.
+        .blocklist_item("DMU_NEW_OBJECT|DMU_OBJECT_END")
+        // ZAP.
+        .allowlist_function("zap_.*")
+        .allowlist_type("zap_.*")
+        .allowlist_var("ZAP_.*")
+        // nvlists, used to describe vdevs and pool configs.
+        .allowlist_function("f?nvlist_.*")
+        .allowlist_function("nvpair_.*")
+        .allowlist_var("NV_UNIQUE_NAME.*")
+        .allowlist_var("ZPOOL_CONFIG_.*")
+        .allowlist_var("VDEV_TYPE_.*")
+        .allowlist_function("zpool_prop_to_name|zfs_prop_to_name")
+        .allowlist_type("zpool_prop_t|zfs_prop_t|pool_state(_t)?")
+        .default_enum_style(bindgen::EnumVariation::Consts)
+        .prepend_enum_name(false)
+        .derive_default(true)
+        .layout_tests(true)
+        .generate_comments(false)
+        .generate()
+        .expect("unable to generate libzpool bindings");
+
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("bindings.rs");
+    bindings
+        .write_to_file(out)
+        .expect("couldn't write bindings");
+}
