@@ -49,18 +49,24 @@
             homepage = "https://github.com/PierreZ/zfs-dmu-rs";
             license = pkgs.lib.licenses.asl20;
             platforms = systems;
-            mainProgram = "zfs-dmu-kv";
+            mainProgram = "zfs-dmu-hello";
           };
         };
         default = zfs-dmu;
       });
 
-      apps = forAllSystems (pkgs: {
-        default = {
-          type = "app";
-          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.zfs-dmu}/bin/zfs-dmu-kv";
-        };
-      });
+      # `nix run .#<example>`, e.g. `nix run .#hello` or `nix run .#kv -- /tmp/kv list`.
+      apps = forAllSystems (pkgs:
+        let
+          pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.zfs-dmu;
+          app = name: {
+            type = "app";
+            program = "${pkg}/bin/zfs-dmu-${name}";
+            meta.description = "zfs-dmu example: ${name}";
+          };
+          names = [ "hello" "objects" "snapshots" "txg" "tree" "inspect" "concurrency" "kv" ];
+        in
+        nixpkgs.lib.genAttrs names app // { default = app "hello"; });
 
       checks = forAllSystems (pkgs:
         let
