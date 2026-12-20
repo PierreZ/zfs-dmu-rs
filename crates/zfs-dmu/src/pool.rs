@@ -552,6 +552,10 @@ fn namecheck(op: &'static str, kind: &str, check: NameCheck, name: &str) -> Resu
     Ok(c)
 }
 
+pub(crate) fn check_snapshot_name(op: &'static str, name: &str) -> Result<CString> {
+    namecheck(op, "snapshot", sys::snapshot_namecheck, name)
+}
+
 fn pool_name(op: &'static str, name: &str) -> Result<CString> {
     namecheck(op, "pool", sys::pool_namecheck, name)
 }

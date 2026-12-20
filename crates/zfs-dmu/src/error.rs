@@ -139,6 +139,7 @@ pub(crate) fn check(op: &'static str, rc: i32) -> Result<()> {
 /// The handful of errno values we need, without pulling in `libc`.
 pub(crate) mod libc_errno {
     pub const ENOENT: i32 = 2;
+    pub const EIO: i32 = 5;
     pub const ESRCH: i32 = 3;
     pub const EEXIST: i32 = 17;
     pub const EINVAL: i32 = 22;

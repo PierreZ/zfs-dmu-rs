@@ -101,6 +101,10 @@ fn main() {
         // Pool-wide space and dedup accounting.
         .allowlist_function("metaslab_class_get_(alloc|space)|spa_(normal|special|dedup)_class|spa_get_dspace|ddt_get_pool_dedup_ratio")
         .opaque_type("metaslab_class|ddt.*")
+        // Send streams (zfs send / zfs receive, without the ioctls).
+        .allowlist_function("zfs_file_(open|close|read)")
+        .allowlist_type("dmu_send_outparams_t|dmu_recv_cookie_t")
+        .opaque_type("dmu_replay_record|receive_record_arg|objlist")
         // Pool health: vdev stats, scrub.
         .allowlist_function("spa_(scan|scan_stop|scan_get_stats|get_stats)")
         .allowlist_type("vdev_stat_t|pool_scan_stat_t|vdev_state_t|vdev_aux_t|pool_scan_func_t|dsl_scan_state_t")
