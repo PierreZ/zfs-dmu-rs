@@ -69,6 +69,24 @@ enum Hold {
     },
 }
 
+/// Largest object number a DMU object can have (`DN_MAX_OBJECT`, 2^48).
+pub const MAX_OBJECT: u64 = 1 << 48;
+
+/// Object 0 is the meta-dnode (the array of every dnode of the objset) and
+/// numbers past 2^48 are reserved (user/group/project accounting objects
+/// are "negative" numbers). Modifying either through the object API would
+/// corrupt the objset, so they are rejected.
+pub(crate) fn check_object(op: &'static str, object: u64) -> Result<()> {
+    if object == 0 || object >= MAX_OBJECT {
+        Err(Error::invalid(
+            op,
+            format!("{object} is not a valid object number"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn covers(h_off: u64, h_len: u64, off: u64, len: u64) -> bool {
     let h_end = if h_len == OBJECT_END {
         u64::MAX
@@ -109,6 +127,23 @@ impl<'os> TxBuilder<'os> {
         }
     }
 
+    /// Validate the object number and check that the object exists (and is
+    /// a ZAP when `zap` is set), so that errors are reported precisely and
+    /// libzpool's VERIFYs on the object type cannot trigger.
+    fn check_existing(&self, op: &'static str, object: u64, zap: bool) -> Result<()> {
+        check_object(op, object)?;
+        let info = self.os.object_info(object).map_err(|e| {
+            Error::from_errno(op, e.errno()).with_detail(format!("object {object}"))
+        })?;
+        if zap && !info.object_type.is_zap() {
+            return Err(Error::invalid(
+                op,
+                format!("object {object} is a {:?}, not a ZAP", info.object_type),
+            ));
+        }
+        Ok(())
+    }
+
     fn fail(&mut self, e: Error) {
         if self.error.is_none() {
             self.error = Some(e);
@@ -120,6 +155,10 @@ impl<'os> TxBuilder<'os> {
     /// `len` is limited to [`MAX_ACCESS`]; declare several holds for bigger
     /// writes (or split them over several transactions).
     pub fn hold_write(&mut self, object: u64, offset: u64, len: u64) -> &mut Self {
+        if let Err(e) = self.check_existing("dmu_tx_hold_write", object, false) {
+            self.fail(e);
+            return self;
+        }
         self.hold_write_target(Target::Existing(object), offset, len)
     }
 
@@ -153,6 +192,10 @@ impl<'os> TxBuilder<'os> {
 
     /// Declare a modification of the bonus buffer of an existing `object`.
     pub fn hold_bonus(&mut self, object: u64) -> &mut Self {
+        if let Err(e) = self.check_existing("dmu_tx_hold_bonus", object, false) {
+            self.fail(e);
+            return self;
+        }
         unsafe { sys::dmu_tx_hold_bonus(self.tx.as_ptr(), object) };
         self.holds.push(Hold::Bonus(Target::Existing(object)));
         self
@@ -162,6 +205,14 @@ impl<'os> TxBuilder<'os> {
     /// (punched into a hole). Use `0, OBJECT_END` to free the whole object
     /// with [`Tx::free_object`].
     pub fn hold_free(&mut self, object: u64, offset: u64, len: u64) -> &mut Self {
+        if let Err(e) = self.check_existing("dmu_tx_hold_free", object, false) {
+            self.fail(e);
+            return self;
+        }
+        if len != OBJECT_END && offset.checked_add(len).is_none() {
+            self.fail(Error::invalid("dmu_tx_hold_free", "offset + len overflows"));
+            return self;
+        }
         unsafe { sys::dmu_tx_hold_free(self.tx.as_ptr(), object, offset, len) };
         self.holds.push(Hold::Free {
             object,
@@ -176,6 +227,11 @@ impl<'os> TxBuilder<'os> {
     /// is an optional hint of the key that will be touched, which lets the
     /// DMU reserve less space.
     pub fn hold_zap(&mut self, object: u64, add: bool, name: Option<&str>) -> &mut Self {
+        // dmu_tx_hold_zap VERIFYs that the object is a ZAP.
+        if let Err(e) = self.check_existing("dmu_tx_hold_zap", object, true) {
+            self.fail(e);
+            return self;
+        }
         self.hold_zap_target(Target::Existing(object), add, name)
     }
 
@@ -267,6 +323,7 @@ impl<'os> TxBuilder<'os> {
             new_objects_left: me.new_objects,
             created: Vec::new(),
             created_zaps: Vec::new(),
+            freed: Vec::new(),
             committed: false,
         })
     }
@@ -289,6 +346,7 @@ pub struct Tx<'os> {
     new_objects_left: u32,
     created: Vec<u64>,
     created_zaps: Vec<u64>,
+    freed: Vec<u64>,
     committed: bool,
 }
 
@@ -304,6 +362,11 @@ impl<'os> Tx<'os> {
     }
 
     fn target_ok(&self, object: u64, t: Target) -> bool {
+        // A freed dnode cannot be touched again in the same transaction:
+        // libzpool would VERIFY-fail looking it up.
+        if self.freed.contains(&object) {
+            return false;
+        }
         match t {
             Target::Existing(o) => o == object,
             Target::New => self.created.contains(&object),
@@ -460,14 +523,15 @@ impl<'os> Tx<'os> {
     }
 
     fn free_declared(&self, object: u64, offset: u64, len: u64) -> bool {
-        self.holds.iter().any(|h| match *h {
-            Hold::Free {
-                object: o,
-                offset: ho,
-                len: hl,
-            } => o == object && covers(ho, hl, offset, len),
-            _ => false,
-        })
+        !self.freed.contains(&object)
+            && self.holds.iter().any(|h| match *h {
+                Hold::Free {
+                    object: o,
+                    offset: ho,
+                    len: hl,
+                } => o == object && covers(ho, hl, offset, len),
+                _ => false,
+            })
     }
 
     /// Free `len` bytes at `offset` of `object` (they read back as zeroes).
@@ -491,7 +555,9 @@ impl<'os> Tx<'os> {
         )?;
         check("dmu_object_free", unsafe {
             sys::dmu_object_free(self.os.raw(), object, self.tx.as_ptr())
-        })
+        })?;
+        self.freed.push(object);
+        Ok(())
     }
 
     fn zap_declared(&self, zap: u64, adding: bool) -> bool {
@@ -675,4 +741,27 @@ unsafe extern "C" fn commit_trampoline(data: *mut c_void, error: c_int) {
     };
     // Never unwind into C.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || f(res)));
+}
+
+impl std::fmt::Debug for TxBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxBuilder")
+            .field("objset", &self.os.name())
+            .field("holds", &self.holds)
+            .field("new_objects", &self.new_objects)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for Tx<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tx")
+            .field("objset", &self.os.name())
+            .field("txg", &self.txg())
+            .field("holds", &self.holds)
+            .field("created", &self.created)
+            .field("freed", &self.freed)
+            .finish()
+    }
 }

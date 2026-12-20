@@ -91,6 +91,9 @@ impl<'pool> Objset<'pool> {
     ///
     /// Holes, and anything past the end of the object, read as zeroes.
     pub fn read(&self, object: u64, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if offset.checked_add(buf.len() as u64).is_none() {
+            return Err(Error::invalid("dmu_read", "offset + len overflows"));
+        }
         check("dmu_read", unsafe {
             sys::dmu_read(
                 self.raw(),
@@ -144,6 +147,7 @@ impl<'pool> Objset<'pool> {
 
     /// Copy the bonus buffer of `object`.
     pub fn read_bonus(&self, object: u64) -> Result<Vec<u8>> {
+        crate::tx::check_object("dmu_bonus_hold", object)?;
         let mut db = ptr::null_mut();
         check("dmu_bonus_hold", unsafe {
             sys::dmu_bonus_hold(self.raw(), object, tag_ptr(&self.tag), &mut db)

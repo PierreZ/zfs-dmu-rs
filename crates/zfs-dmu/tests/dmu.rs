@@ -391,3 +391,309 @@ fn bad_inputs() {
     assert!(Pool::create("ok", &empty).is_err());
     assert!(Pool::import("missing", &[dir.path()]).unwrap_err().errno() != 0);
 }
+
+#[test]
+fn reserved_objects_and_freed_dnodes_are_rejected() {
+    let (_dir, pool) = fresh_pool("reserved");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+
+    // Object 0 is the meta-dnode, numbers >= 2^48 are reserved.
+    for bad in [0, zfs_dmu::MAX_OBJECT, u64::MAX] {
+        let mut tx = os.tx();
+        tx.hold_write(bad, 0, 8);
+        assert_eq!(tx.assign().err().unwrap().errno(), 22, "object {bad}");
+        let mut tx = os.tx();
+        tx.hold_free(bad, 0, OBJECT_END);
+        assert!(tx.assign().is_err());
+        let mut tx = os.tx();
+        tx.hold_zap(bad, true, None);
+        assert!(tx.assign().is_err());
+        let mut tx = os.tx();
+        tx.hold_bonus(bad);
+        assert!(tx.assign().is_err());
+    }
+
+    // A hold on an object that does not exist fails at assign time.
+    let mut tx = os.tx();
+    tx.hold_write(12345, 0, 8);
+    let r = tx.assign();
+    assert!(r.as_ref().unwrap_err().is_not_found(), "{r:?}");
+
+    // Once freed in a transaction, an object cannot be touched again in it.
+    let mut tx = os.tx();
+    tx.hold_new_object().hold_new_object_write(0, 8);
+    let mut tx = tx.assign().unwrap();
+    let obj = tx.create_object(ObjectType::UINT8_DATA).unwrap();
+    tx.commit_sync();
+    let mut tx = os.tx();
+    tx.hold_free(obj, 0, OBJECT_END)
+        .hold_write(obj, 0, 8)
+        .hold_bonus(obj);
+    let mut tx = tx.assign().unwrap();
+    tx.free_object(obj).unwrap();
+    assert!(tx.write(obj, 0, b"zombie!!").is_err());
+    assert!(tx.free_object(obj).is_err());
+    assert!(tx.free_range(obj, 0, 8).is_err());
+    tx.commit_sync();
+    assert!(!os.exists(obj).unwrap());
+}
+
+#[test]
+fn zap_operations_on_non_zap_objects_fail_cleanly() {
+    let (_dir, pool) = fresh_pool("notzap");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let mut tx = os.tx();
+    tx.hold_new_object();
+    let mut tx = tx.assign().unwrap();
+    let obj = tx.create_object(ObjectType::UINT8_DATA).unwrap();
+    // Created in this tx as a plain object: not a ZAP.
+    assert!(tx.zap_add_u64(obj, "k", 1).is_err());
+    tx.commit_sync();
+
+    // Declaring a ZAP hold on a non-ZAP object is refused at assign time
+    // (libzpool would VERIFY-fail on it).
+    let mut tx = os.tx();
+    tx.hold_zap(obj, true, Some("k"));
+    assert_eq!(tx.assign().unwrap_err().errno(), 22);
+    assert!(os.zap_lookup_u64(obj, "k").is_err());
+    assert!(os.zap_count(obj).is_err());
+    assert!(os.zap_entries(obj).next().unwrap().is_err());
+
+    // Creating a ZAP needs a ZAP type, and objects need a valid type.
+    let mut tx = os.tx();
+    tx.hold_new_zap().hold_new_object();
+    let mut tx = tx.assign().unwrap();
+    assert!(tx.create_zap(ObjectType::UINT8_DATA).is_err());
+    assert!(tx.create_object(ObjectType::NONE).is_err());
+    assert!(tx.create_object(ObjectType(0x80 | 0x1f)).is_err());
+    assert!(tx.create_object(ObjectType(0x1ff)).is_err());
+    assert!(tx
+        .create_object_with(ObjectType::UINT8_DATA, 1000, 0)
+        .is_err());
+    assert!(tx
+        .create_object_with(ObjectType::UINT8_DATA, 4096, zfs_dmu::MAX_BONUS_LEN + 1)
+        .is_err());
+}
+
+#[test]
+fn names_are_validated() {
+    let (_dir, pool) = fresh_pool("names");
+    for bad in [
+        "",
+        "a b@",
+        "x@y",
+        "has%percent",
+        "trailing/",
+        "a//b",
+        &"x".repeat(300),
+    ] {
+        let r = pool.create_objset(bad);
+        assert_eq!(
+            r.as_ref().err().map(|e| e.errno()),
+            Some(22),
+            "{bad:?}: {r:?}"
+        );
+    }
+    let r = pool.create_objset("good-name_1.2:3");
+    assert!(r.is_ok(), "{r:?}");
+    // OTHER objsets cannot have children (only ZPL filesystems can).
+    let e = pool.create_objset("good-name_1.2:3/child").unwrap_err();
+    assert!(e.to_string().contains("ZFS_ERR_WRONG_PARENT"), "{e}");
+    assert!(pool
+        .create_objset("missing/child")
+        .unwrap_err()
+        .is_not_found());
+    assert!(pool.snapshot("good-name_1.2:3", "bad@snap").is_err());
+    assert!(pool.snapshot("good-name_1.2:3", "").is_err());
+    pool.snapshot("good-name_1.2:3", "ok").unwrap();
+    assert!(pool.open_objset_readonly("good-name_1.2:3@ok").is_ok());
+    assert!(pool.destroy_objset("").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let v = Pool::create_file_vdev(dir.path().join("v"), VDEV_SIZE).unwrap();
+    for bad in [
+        "mirror", "raidz", "draid", "-x", "1a", "a/b", "a@b", "a%b", "a!b",
+    ] {
+        assert!(Pool::create(bad, &[&v]).is_err(), "{bad:?}");
+    }
+}
+
+/// Deterministic xorshift, so failures can be replayed with the printed seed.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+fn seed() -> u64 {
+    std::env::var("ZFS_DMU_TEST_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64
+                | 1
+        })
+}
+
+/// Random writes, frees and reads on a few objects, checked against an
+/// in-memory model, with syncs and full export/import cycles in between.
+#[test]
+fn randomized_against_model() {
+    const SPAN: u64 = 4 << 20;
+    const OBJECTS: usize = 3;
+    let seed = seed();
+    eprintln!("randomized_against_model: ZFS_DMU_TEST_SEED={seed}");
+    let mut rng = Rng(seed);
+
+    let (dir, pool) = fresh_pool("model");
+    let name = pool.name().to_owned();
+    pool.create_objset("os").unwrap();
+    let mut pool = Some(pool);
+
+    let block_sizes = [512u32, 4096, 128 * 1024];
+    let mut objs = Vec::new();
+    {
+        let os = pool.as_ref().unwrap().open_objset("os").unwrap();
+        let mut tx = os.tx();
+        for _ in 0..OBJECTS {
+            tx.hold_new_object();
+        }
+        let mut tx = tx.assign().unwrap();
+        for bs in block_sizes {
+            objs.push(
+                tx.create_object_with(ObjectType::UINT8_DATA, bs, 0)
+                    .unwrap(),
+            );
+        }
+        tx.commit();
+    }
+    let mut model = vec![vec![0u8; SPAN as usize]; OBJECTS];
+
+    for round in 0..6 {
+        let p = pool.as_ref().unwrap();
+        let os = p.open_objset("os").unwrap();
+        for _ in 0..60 {
+            let i = rng.below(OBJECTS as u64) as usize;
+            let obj = objs[i];
+            let off = rng.below(SPAN);
+            let len = rng.below((SPAN - off).min(300_000)) + 1;
+            match rng.below(10) {
+                0..=4 => {
+                    let byte = rng.next() as u8;
+                    let data: Vec<u8> = (0..len).map(|k| byte.wrapping_add(k as u8)).collect();
+                    let mut tx = os.tx();
+                    tx.hold_write(obj, off, len);
+                    let mut tx = tx.assign().unwrap();
+                    tx.write(obj, off, &data).unwrap();
+                    tx.commit();
+                    model[i][off as usize..(off + len) as usize].copy_from_slice(&data);
+                }
+                5..=6 => {
+                    let mut tx = os.tx();
+                    tx.hold_free(obj, off, len);
+                    let mut tx = tx.assign().unwrap();
+                    tx.free_range(obj, off, len).unwrap();
+                    tx.commit();
+                    model[i][off as usize..(off + len) as usize].fill(0);
+                }
+                7 => os.sync(),
+                _ => {
+                    let got = os.read_vec(obj, off, len as usize).unwrap();
+                    assert!(
+                        got == model[i][off as usize..(off + len) as usize],
+                        "seed {seed}: mismatch in object {obj} at {off}+{len}"
+                    );
+                }
+            }
+        }
+        // Full comparison, then a reboot of the pool every other round.
+        for (i, &obj) in objs.iter().enumerate() {
+            assert!(
+                os.read_vec(obj, 0, SPAN as usize).unwrap() == model[i],
+                "seed {seed}: object {obj} differs after round {round}"
+            );
+        }
+        drop(os);
+        if round % 2 == 1 {
+            pool.take().unwrap().export().unwrap();
+            pool = Some(Pool::import(&name, &[dir.path()]).unwrap());
+        }
+    }
+    let p = pool.take().unwrap();
+    let os = p.open_objset("os").unwrap();
+    for (i, &obj) in objs.iter().enumerate() {
+        assert!(os.read_vec(obj, 0, SPAN as usize).unwrap() == model[i]);
+    }
+}
+
+/// A ZAP checked against a BTreeMap through random adds, updates, removes
+/// and reimports (exercises micro -> fat ZAP upgrades and leaf splits).
+#[test]
+fn randomized_zap_against_model() {
+    use std::collections::BTreeMap;
+    let seed = seed();
+    eprintln!("randomized_zap_against_model: ZFS_DMU_TEST_SEED={seed}");
+    let mut rng = Rng(seed ^ 0x9e3779b97f4a7c15);
+    let (dir, pool) = fresh_pool("zapmodel");
+    let name = pool.name().to_owned();
+    pool.create_objset("os").unwrap();
+    let mut pool = Some(pool);
+    let mut model = BTreeMap::<String, u64>::new();
+
+    for _round in 0..4 {
+        let p = pool.as_ref().unwrap();
+        let os = p.open_objset("os").unwrap();
+        for _ in 0..40 {
+            let mut tx = os.tx();
+            tx.hold_zap(ROOT_ZAP, true, None);
+            let mut tx = tx.assign().unwrap();
+            for _ in 0..rng.below(50) {
+                // Short names stay micro-ZAP friendly, long ones force a fat ZAP.
+                let key = if rng.below(20) == 0 {
+                    format!("long-{}-{}", "k".repeat(60), rng.below(500))
+                } else {
+                    format!("k{}", rng.below(1500))
+                };
+                match rng.below(3) {
+                    0 | 1 => {
+                        let v = rng.next();
+                        tx.zap_update_u64(ROOT_ZAP, &key, v).unwrap();
+                        model.insert(key, v);
+                    }
+                    _ => {
+                        let r = tx.zap_remove(ROOT_ZAP, &key);
+                        assert_eq!(r.is_ok(), model.remove(&key).is_some(), "seed {seed}");
+                    }
+                }
+            }
+            tx.commit();
+        }
+        assert_eq!(
+            os.zap_count(ROOT_ZAP).unwrap(),
+            model.len() as u64,
+            "seed {seed}"
+        );
+        let mut listed: Vec<(String, u64)> = os
+            .zap_entries(ROOT_ZAP)
+            .map(|e| e.map(|e| (e.name, e.first_integer)).unwrap())
+            .collect();
+        listed.sort();
+        let expected: Vec<(String, u64)> = model.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert!(listed == expected, "seed {seed}: ZAP differs from model");
+        drop(os);
+        pool.take().unwrap().export().unwrap();
+        pool = Some(Pool::import(&name, &[dir.path()]).unwrap());
+    }
+}

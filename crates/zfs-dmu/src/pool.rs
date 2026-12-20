@@ -260,18 +260,38 @@ impl Pool {
         } else {
             format!("{}/{}", self.name(), name)
         };
-        CString::new(full).map_err(|_| Error::invalid(op, "dataset name contains a NUL byte"))
+        // entity_namecheck accepts datasets, snapshots and bookmarks.
+        namecheck(op, "dataset", sys::entity_namecheck, &full)
+    }
+
+    fn filesystem_name(&self, op: &'static str, name: &str) -> Result<CString> {
+        let full = self.dataset_name(op, name)?;
+        namecheck(
+            op,
+            "dataset",
+            sys::dataset_namecheck,
+            full.to_str().unwrap(),
+        )
     }
 
     /// Create a new objset (a dataset of type `DMU_OST_OTHER`, i.e. a raw
     /// object store that no ZPL or zvol code will interpret) named
     /// `<pool>/<name>`.
     ///
+    /// `name` must be a direct child of the pool's root dataset: `OTHER`
+    /// objsets cannot have children (`ZFS_ERR_WRONG_PARENT`).
+    ///
     /// The objset is created with a ZAP at object [`ROOT_ZAP`] (created in the
     /// same transaction group as the objset itself), so you always have a
     /// place to record where your other objects are.
     pub fn create_objset(&self, name: &str) -> Result<()> {
-        let full = self.dataset_name("dmu_objset_create", name)?;
+        if name.is_empty() {
+            return Err(Error::invalid(
+                "dmu_objset_create",
+                "the root dataset already exists",
+            ));
+        }
+        let full = self.filesystem_name("dmu_objset_create", name)?;
         check("dmu_objset_create", unsafe {
             sys::dmu_objset_create(
                 full.as_ptr(),
@@ -306,9 +326,14 @@ impl Pool {
     /// root block pointer of the objset, and blocks it references are no
     /// longer freed when the live objset overwrites them.
     pub fn snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
-        let fs = self.dataset_name("dmu_objset_snapshot_one", dataset)?;
-        let snap = CString::new(snapshot)
-            .map_err(|_| Error::invalid("dmu_objset_snapshot_one", "NUL byte in snapshot name"))?;
+        let fs = self.filesystem_name("dmu_objset_snapshot_one", dataset)?;
+        namecheck(
+            "dmu_objset_snapshot_one",
+            "snapshot",
+            sys::snapshot_namecheck,
+            &format!("{}@{snapshot}", fs.to_str().unwrap()),
+        )?;
+        let snap = CString::new(snapshot).unwrap();
         check("dmu_objset_snapshot_one", unsafe {
             sys::dmu_objset_snapshot_one(fs.as_ptr(), snap.as_ptr())
         })
@@ -323,7 +348,7 @@ impl Pool {
                 "cannot destroy the root dataset",
             ));
         }
-        let full = self.dataset_name("dsl_destroy_head", name)?;
+        let full = self.filesystem_name("dsl_destroy_head", name)?;
         check("dsl_destroy_head", unsafe {
             sys::dsl_destroy_head(full.as_ptr())
         })
@@ -332,6 +357,12 @@ impl Pool {
     /// Destroy the snapshot `<pool>/<dataset>@<snapshot>`.
     pub fn destroy_snapshot(&self, dataset: &str, snapshot: &str) -> Result<()> {
         let full = self.dataset_name("dsl_destroy_snapshot", &format!("{dataset}@{snapshot}"))?;
+        namecheck(
+            "dsl_destroy_snapshot",
+            "snapshot",
+            sys::snapshot_namecheck,
+            full.to_str().unwrap(),
+        )?;
         check("dsl_destroy_snapshot", unsafe {
             sys::dsl_destroy_snapshot(full.as_ptr(), 0)
         })
@@ -430,17 +461,26 @@ fn no_cachefile_props() -> NvList {
     props
 }
 
-fn pool_name(op: &'static str, name: &str) -> Result<CString> {
-    let ok = !name.is_empty()
-        && name.len() < 240
-        && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | ' '));
-    if !ok {
-        return Err(Error::invalid(op, format!("invalid pool name {name:?}")));
+type NameCheck =
+    unsafe extern "C" fn(*const c_char, *mut sys::namecheck_err_t, *mut c_char) -> c_int;
+
+/// Validate a name with the same rules as `zpool(8)` / `zfs(8)`. libzpool
+/// itself trusts its callers here, and some invalid names trip assertions.
+fn namecheck(op: &'static str, kind: &str, check: NameCheck, name: &str) -> Result<CString> {
+    let c = CString::new(name)
+        .map_err(|_| Error::invalid(op, format!("{kind} name contains a NUL byte")))?;
+    let mut why: sys::namecheck_err_t = 0;
+    let mut what: c_char = 0;
+    // '%' passes namecheck because ZFS uses it for internal temporary
+    // datasets (`%recv`); zfs(8) refuses it in user-supplied names.
+    if name.contains('%') || unsafe { check(c.as_ptr(), &mut why, &mut what) } != 0 {
+        return Err(Error::invalid(op, format!("invalid {kind} name {name:?}")));
     }
-    Ok(CString::new(name).unwrap())
+    Ok(c)
+}
+
+fn pool_name(op: &'static str, name: &str) -> Result<CString> {
+    namecheck(op, "pool", sys::pool_namecheck, name)
 }
 
 fn path_cstring(op: &'static str, p: &Path) -> Result<CString> {

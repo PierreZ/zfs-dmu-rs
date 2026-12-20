@@ -81,6 +81,9 @@ fn main() {
         .allowlist_var("ZPOOL_CONFIG_.*")
         .allowlist_var("VDEV_TYPE_.*")
         .allowlist_function("zpool_prop_to_name|zfs_prop_to_name")
+        // Name validation, as zpool(8) and zfs(8) do it.
+        .allowlist_function("(pool|entity|dataset|snapshot|zfs_component)_namecheck")
+        .allowlist_type("namecheck_err_t")
         .allowlist_type("zpool_prop_t|zfs_prop_t|pool_state(_t)?")
         .default_enum_style(bindgen::EnumVariation::Consts)
         .prepend_enum_name(false)

@@ -65,7 +65,9 @@ pub use error::{Error, Result};
 pub use objset::{Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
 pub use runtime::init;
-pub use tx::{Tx, TxBuilder, DEFAULT_BLOCK_SIZE, MAX_ACCESS, MAX_BONUS_LEN, OBJECT_END};
+pub use tx::{
+    Tx, TxBuilder, DEFAULT_BLOCK_SIZE, MAX_ACCESS, MAX_BONUS_LEN, MAX_OBJECT, OBJECT_END,
+};
 pub use types::{ObjectInfo, ObjectType};
 pub use zap::{ZapEntries, ZapEntry, ZapValueInfo};
 

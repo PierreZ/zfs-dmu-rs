@@ -18,3 +18,4 @@
 #include <sys/dsl_destroy.h>
 #include <libnvpair.h>
 #include <libzutil.h>
+#include <zfs_namecheck.h>

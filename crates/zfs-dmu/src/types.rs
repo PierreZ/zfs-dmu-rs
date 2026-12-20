@@ -84,8 +84,12 @@ impl ObjectType {
     }
 
     pub(crate) fn validate_alloc(self, op: &'static str) -> crate::Result<()> {
+        // Mirrors DMU_OT_IS_VALID(): the type is stored in a u8 on disk.
         let legacy_ok = self.0 > sys::DMU_OT_NONE && self.0 < sys::DMU_OT_NUMTYPES;
-        if legacy_ok || self.is_new_style() {
+        let new_ok = self.is_new_style()
+            && self.0 <= 0xff
+            && (self.0 & sys::DMU_OT_BYTESWAP_MASK) < sys::DMU_BSWAP_NUMFUNCS;
+        if legacy_ok || new_ok {
             Ok(())
         } else {
             Err(crate::Error::invalid(
