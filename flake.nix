@@ -64,7 +64,7 @@
             program = "${pkg}/bin/zfs-dmu-${name}";
             meta.description = "zfs-dmu example: ${name}";
           };
-          names = [ "hello" "objects" "snapshots" "txg" "tree" "inspect" "concurrency" "kv" "blocks" "changes" "clones" "bench" ];
+          names = [ "hello" "objects" "snapshots" "txg" "tree" "inspect" "concurrency" "kv" "blocks" "changes" "clones" "bench" "properties" "dnodes" ];
         in
         nixpkgs.lib.genAttrs names app // { default = app "hello"; });
 
@@ -92,7 +92,7 @@
           # Every example is a self-contained experiment: run them all.
           examples = pkgs.runCommand "zfs-dmu-examples" { } ''
             export TMPDIR=$(mktemp -d)
-            for ex in hello objects snapshots txg tree inspect concurrency blocks changes clones; do
+            for ex in hello objects snapshots txg tree inspect concurrency blocks changes clones properties dnodes; do
               echo "=== $ex"
               ${pkg}/bin/zfs-dmu-$ex
             done

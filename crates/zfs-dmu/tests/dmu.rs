@@ -928,3 +928,131 @@ fn dataset_info_tracks_snapshots() {
     assert!(si.creation_txg > oi.creation_txg);
     assert!(si.referenced_bytes >= 256 * 1024);
 }
+
+/// Non-hole level-0 block pointers of `object`.
+fn data_blocks(os: &zfs_dmu::Objset, object: u64) -> Vec<zfs_dmu::BlockPointer> {
+    let mut out = Vec::new();
+    os.traverse(0, |bp| {
+        if bp.bookmark.object == object && bp.bookmark.level == 0 && !bp.hole {
+            out.push(bp.clone());
+        }
+        zfs_dmu::Visit::Continue
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn properties_change_how_blocks_are_written() {
+    let (_dir, pool) = fresh_pool("props");
+    pool.create_objset("os").unwrap();
+    assert_eq!(pool.property("os", "compression").unwrap(), "on");
+    // Inherited from the root dataset; aliases work.
+    pool.set_property("", "compress", "gzip-9").unwrap();
+    assert_eq!(pool.property("os", "compression").unwrap(), "gzip-9");
+    pool.set_property("os", "checksum", "sha256").unwrap();
+    pool.set_property("os", "copies", "3").unwrap();
+    pool.set_property("os", "recordsize", "64K").unwrap();
+    assert_eq!(pool.property("os", "recordsize").unwrap(), "65536");
+    assert_eq!(pool.property("os", "copies").unwrap(), "3");
+
+    let os = pool.open_objset("os").unwrap();
+    // Compressible, but not so much that it fits in an embedded block pointer.
+    let text: Vec<u8> = (0..3000)
+        .flat_map(|i| {
+            format!("line {i}: the quick brown fox jumps over the lazy dog\n").into_bytes()
+        })
+        .collect();
+    let a = new_object_with(&os, &text, 128 << 10);
+    let bps = data_blocks(&os, a);
+    assert!(!bps.is_empty());
+    for bp in &bps {
+        assert_eq!(bp.compression.name(), "gzip-9");
+        assert_eq!(bp.checksum.name(), "sha256");
+        assert_eq!(bp.dvas.len(), 3, "copies=3 gives three DVAs");
+        assert!(bp.psize < bp.lsize);
+    }
+
+    // Changing a property applies to new writes on the open objset; old
+    // blocks keep what they were written with.
+    pool.set_property("os", "compression", "zstd").unwrap();
+    pool.set_property("os", "copies", "1").unwrap();
+    let b = new_object_with(&os, &text, 128 << 10);
+    for bp in data_blocks(&os, b) {
+        assert_eq!(bp.compression.name(), "zstd");
+        assert!(!bp.embedded);
+        assert_eq!(bp.dvas.len(), 1);
+    }
+    assert_eq!(data_blocks(&os, a)[0].compression.name(), "gzip-9");
+    assert_eq!(os.read_vec(b, 0, text.len()).unwrap(), text);
+
+    for (name, value) in [
+        ("compression", "bogus"),
+        ("recordsize", "1000"),
+        ("recordsize", "32M"),
+        ("copies", "4"),
+        ("copies", "0"),
+        ("mountpoint", "/mnt"),
+        ("nosuchprop", "1"),
+    ] {
+        let e = pool.set_property("os", name, value).unwrap_err();
+        assert_eq!(e.errno(), 22, "{name}={value}");
+    }
+}
+
+#[test]
+fn dedup_shares_identical_blocks() {
+    let (_dir, pool) = fresh_pool("dedup");
+    pool.create_objset("os").unwrap();
+    pool.set_property("os", "dedup", "on").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let data = noise(4 * 4096, 42);
+    let a = new_object_with(&os, &data, 4096);
+    let b = new_object_with(&os, &data, 4096);
+    let (ba, bb) = (data_blocks(&os, a), data_blocks(&os, b));
+    assert_eq!(ba.len(), 4);
+    for (x, y) in ba.iter().zip(&bb) {
+        assert!(x.dedup && y.dedup);
+        assert_eq!(x.dvas[0], y.dvas[0], "same data, same place on disk");
+    }
+    assert_eq!(os.read_vec(b, 0, data.len()).unwrap(), data);
+}
+
+#[test]
+fn large_dnodes_hold_big_bonus_buffers() {
+    use zfs_dmu::{max_bonus_len, MAX_DNODE_SIZE};
+    let (_dir, pool) = fresh_pool("dnsize");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let meta = noise(3000, 9);
+
+    let mut tx = os.tx();
+    tx.hold_new_object().hold_new_object();
+    let mut tx = tx.assign().unwrap();
+    for (dn, bonus) in [(1000, 0), (4096, 4096), (MAX_DNODE_SIZE * 2, 0)] {
+        let e = tx
+            .create_object_dnsize(ObjectType::UINT8_DATA, 4096, bonus, dn)
+            .unwrap_err();
+        assert_eq!(e.errno(), 22, "dnode {dn} bonus {bonus}");
+    }
+    let big = tx
+        .create_object_dnsize(ObjectType::UINT8_DATA, 4096, max_bonus_len(4096), 4096)
+        .unwrap();
+    let next = tx.create_object(ObjectType::UINT8_DATA).unwrap();
+    tx.commit_sync();
+    // A 4 KiB dnode takes 8 slots of 512 bytes.
+    assert!(next >= big + 8, "big={big} next={next}");
+
+    let info = os.object_info(big).unwrap();
+    assert_eq!(info.dnode_size, 4096);
+    assert_eq!(info.bonus_size, max_bonus_len(4096) as u64);
+
+    let mut tx = os.tx();
+    tx.hold_bonus(big);
+    let mut tx = tx.assign().unwrap();
+    tx.write_bonus(big, &meta).unwrap();
+    tx.commit_sync();
+    let bonus = os.read_bonus(big).unwrap();
+    assert_eq!(bonus.len(), max_bonus_len(4096) as usize);
+    assert_eq!(&bonus[..meta.len()], &meta[..]);
+}

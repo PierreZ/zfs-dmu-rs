@@ -270,16 +270,21 @@ impl<'pool> Objset<'pool> {
         check("traverse_dataset", rc)
     }
 
-    /// Copy the bonus buffer of `object`.
+    /// Copy the bonus buffer of `object`: the `bonus_len` bytes chosen
+    /// when it was created ([`ObjectInfo::bonus_size`](crate::ObjectInfo)).
     pub fn read_bonus(&self, object: u64) -> Result<Vec<u8>> {
         crate::tx::check_object("dmu_bonus_hold", object)?;
+        let len = self.object_info(object)?.bonus_size as usize;
         let mut db = ptr::null_mut();
         check("dmu_bonus_hold", unsafe {
             sys::dmu_bonus_hold(self.raw(), object, tag_ptr(&self.tag), &mut db)
         })?;
         let out = unsafe {
             let db = &*db;
-            std::slice::from_raw_parts(db.db_data as *const u8, db.db_size as usize).to_vec()
+            // The bonus dbuf spans every byte the dnode could hold, which
+            // for large dnodes is more than the object's bonus length.
+            let n = len.min(db.db_size as usize);
+            std::slice::from_raw_parts(db.db_data as *const u8, n).to_vec()
         };
         unsafe { sys::dmu_buf_rele(db, tag_ptr(&self.tag)) };
         Ok(out)

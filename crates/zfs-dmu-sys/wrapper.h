@@ -23,3 +23,7 @@
 #include <libzutil.h>
 #include <zfs_namecheck.h>
 #include <zfeature_common.h>
+#include <sys/dsl_prop.h>
+#include <zfs_prop.h>
+#include <sys/metaslab.h>
+#include <sys/ddt.h>

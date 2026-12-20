@@ -48,6 +48,8 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`blocks`](crates/zfs-dmu/examples/blocks.rs) | Walk the block tree: DVAs, sizes, compression, checksums, birth txgs, embedded blocks, COW up to the root |
 | [`changes`](crates/zfs-dmu/examples/changes.rs) | What changed since a txg, like `zfs send -i`: birth-txg pruning, changed objects, SEEK_DATA/SEEK_HOLE |
 | [`clones`](crates/zfs-dmu/examples/clones.rs) | Writable clones of a snapshot sharing blocks, space accounting, and `promote` |
+| [`properties`](crates/zfs-dmu/examples/properties.rs) | `zfs set` from the DMU's side: compression algorithms compared, checksums, `copies`, dedup |
+| [`dnodes`](crates/zfs-dmu/examples/dnodes.rs) | Large dnodes: per-object metadata in the bonus buffer instead of a data block, and what it buys |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen

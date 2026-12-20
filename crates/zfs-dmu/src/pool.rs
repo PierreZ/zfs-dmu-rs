@@ -247,6 +247,29 @@ impl Pool {
         self.with_spa(|spa| unsafe { sys::spa_last_synced_txg(spa) })
     }
 
+    /// Bytes allocated on the pool's vdevs (`metaslab_class_get_alloc` over
+    /// the normal, special and dedup allocation classes), as of the last
+    /// synced txg. Unlike a dataset's `used`, this sees dedup: a block
+    /// referenced three times is allocated once.
+    pub fn allocated_bytes(&self) -> u64 {
+        self.with_spa(|spa| unsafe {
+            sys::metaslab_class_get_alloc(sys::spa_normal_class(spa))
+                + sys::metaslab_class_get_alloc(sys::spa_special_class(spa))
+                + sys::metaslab_class_get_alloc(sys::spa_dedup_class(spa))
+        })
+    }
+
+    /// Size of the pool's usable space in bytes (`spa_get_dspace`).
+    pub fn capacity_bytes(&self) -> u64 {
+        self.with_spa(|spa| unsafe { sys::spa_get_dspace(spa) })
+    }
+
+    /// Pool-wide dedup ratio, in percent (`zpool list`'s DEDUP column × 100;
+    /// 100 when nothing is deduplicated).
+    pub fn dedup_ratio_percent(&self) -> u64 {
+        self.with_spa(|spa| unsafe { sys::ddt_get_pool_dedup_ratio(spa) })
+    }
+
     /// Wait until everything committed so far is on disk.
     pub fn sync(&self) {
         self.with_spa(|spa| unsafe { sys::txg_wait_synced(sys::spa_get_dsl(spa), 0) })
@@ -265,7 +288,7 @@ impl Pool {
 
     /// Full dataset name for `name` inside this pool (`""` is the pool's root
     /// dataset).
-    fn dataset_name(&self, op: &'static str, name: &str) -> Result<CString> {
+    pub(crate) fn dataset_name(&self, op: &'static str, name: &str) -> Result<CString> {
         let full = if name.is_empty() {
             self.name().to_owned()
         } else {
@@ -275,7 +298,7 @@ impl Pool {
         namecheck(op, "dataset", sys::entity_namecheck, &full)
     }
 
-    fn filesystem_name(&self, op: &'static str, name: &str) -> Result<CString> {
+    pub(crate) fn filesystem_name(&self, op: &'static str, name: &str) -> Result<CString> {
         let full = self.dataset_name(op, name)?;
         namecheck(
             op,
@@ -551,10 +574,10 @@ fn cstr(bytes: &'static [u8]) -> &'static CStr {
 }
 
 /// Minimal owned `nvlist_t`.
-struct NvList(*mut sys::nvlist_t);
+pub(crate) struct NvList(pub(crate) *mut sys::nvlist_t);
 
 impl NvList {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         NvList(unsafe { sys::fnvlist_alloc() })
     }
     fn add_str(&self, key: &[u8], val: &CStr) {

@@ -41,6 +41,16 @@ pub const DEFAULT_BLOCK_SIZE: u32 = 128 * 1024;
 /// (`DN_OLD_MAX_BONUSLEN`).
 pub const MAX_BONUS_LEN: u16 = 320;
 
+/// Largest dnode (`DNODE_MAX_SIZE`, 16 KiB), with the `large_dnode` feature.
+pub const MAX_DNODE_SIZE: u32 = 16 << 10;
+
+/// Largest bonus buffer a dnode of `dnode_size` bytes can hold
+/// (`DN_BONUS_SIZE`): the dnode minus its 64-byte core and one block
+/// pointer. 320 bytes for a classic 512-byte dnode, 16192 for a 16 KiB one.
+pub const fn max_bonus_len(dnode_size: u32) -> u32 {
+    dnode_size - 64 - 128
+}
+
 /// Largest range a single write hold may cover (`DMU_MAX_ACCESS`, 64 MiB).
 pub const MAX_ACCESS: u64 = sys::DMU_MAX_ACCESS as u64;
 
@@ -410,6 +420,22 @@ impl<'os> Tx<'os> {
         block_size: u32,
         bonus_len: u16,
     ) -> Result<u64> {
+        self.create_object_dnsize(ty, block_size, bonus_len as u32, 512)
+    }
+
+    /// Like [`Tx::create_object_with`], with a *large dnode*: `dnode_size`
+    /// is a power of two from 512 B to [`MAX_DNODE_SIZE`], and the bonus
+    /// buffer can grow to [`max_bonus_len`]`(dnode_size)`. A large dnode
+    /// occupies several consecutive 512-byte dnode slots in the meta-dnode,
+    /// so small metadata lives right in the dnode block instead of in a
+    /// separate block (this is what `dnodesize=auto` does for ZPL xattrs).
+    pub fn create_object_dnsize(
+        &mut self,
+        ty: ObjectType,
+        block_size: u32,
+        bonus_len: u32,
+        dnode_size: u32,
+    ) -> Result<u64> {
         const OP: &str = "dmu_object_alloc";
         ty.validate_alloc(OP)?;
         if !block_size.is_power_of_two()
@@ -420,10 +446,17 @@ impl<'os> Tx<'os> {
                 format!("invalid block size {block_size}"),
             ));
         }
-        if bonus_len > MAX_BONUS_LEN {
+        if !dnode_size.is_power_of_two() || !(512..=MAX_DNODE_SIZE).contains(&dnode_size) {
             return Err(Error::invalid(
                 OP,
-                format!("bonus buffer larger than {MAX_BONUS_LEN}"),
+                format!("invalid dnode size {dnode_size}"),
+            ));
+        }
+        let max = max_bonus_len(dnode_size);
+        if bonus_len > max {
+            return Err(Error::invalid(
+                OP,
+                format!("bonus buffer larger than {max} for a {dnode_size}-byte dnode"),
             ));
         }
         self.take_new_object(OP)?;
@@ -433,12 +466,13 @@ impl<'os> Tx<'os> {
             ObjectType::UINT8_METADATA
         };
         let obj = unsafe {
-            sys::dmu_object_alloc(
+            sys::dmu_object_alloc_dnsize(
                 self.os.raw(),
                 ty.0,
                 block_size as c_int,
                 bonus_type.0,
                 bonus_len as c_int,
+                dnode_size as c_int,
                 self.tx.as_ptr(),
             )
         };
@@ -497,13 +531,16 @@ impl<'os> Tx<'os> {
             .iter()
             .any(|h| matches!(*h, Hold::Bonus(t) if self.target_ok(object, t)));
         self.require(OP, ok, || format!("bonus of object {object}"))?;
+        // The object's bonus length, not the dbuf size: for large dnodes
+        // the bonus dbuf covers the whole dnode tail.
+        let len = self.os.object_info(object)?.bonus_size as usize;
         let tag = 0u8;
         let mut db = ptr::null_mut();
         check(OP, unsafe {
             sys::dmu_bonus_hold(self.os.raw(), object, tag_ptr(&tag), &mut db)
         })?;
         let res = unsafe {
-            let size = (*db).db_size as usize;
+            let size = len.min((*db).db_size as usize);
             if data.len() > size {
                 Err(Error::invalid(
                     OP,
