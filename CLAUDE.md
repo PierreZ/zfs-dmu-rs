@@ -29,7 +29,7 @@ tracked files.
   Symbols from such headers are declared by hand in `src/lib.rs`
   (`spa_config_path`).
 - `crates/zfs-dmu`: the safe API (`pool.rs`, `objset.rs`, `tx.rs`, `zap.rs`,
-  `types.rs`), with tests in `tests/dmu.rs` and examples in `examples/`.
+  `blocks.rs`, `types.rs`), with tests in `tests/dmu.rs` and examples in `examples/`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.
 
@@ -44,6 +44,11 @@ tracked files.
   an undeclared modification trips `VERIFY` in libzpool and aborts the process.
 - Anything that could hit a libzpool `VERIFY`/`ASSERT` must be validated on
   the Rust side first (sizes, block sizes, bonus length, names, object types).
+- libzpool is a `ZFS_DEBUG` build: `ASSERT`s are live and some struct layouts
+  depend on that flag. Never read internal struct fields from Rust; call
+  accessors (`dsl_get_*`, `spa_*`) and keep DSL types opaque in `build.rs`.
+- `Pool::create` enables every feature from `spa_feature_table`, like
+  `zpool create`. Tests rely on lz4 and embedded_data.
 - Lifetimes: `Tx` < `Objset` < `Pool`. `Objset::drop` runs `txg_wait_callbacks`
   before disowning, because commit callbacks own boxed Rust closures.
 - `Pool::import` uses our own `pool_config_ops` (see `pool.rs`): libzpool's

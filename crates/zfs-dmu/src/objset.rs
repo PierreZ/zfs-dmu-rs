@@ -7,6 +7,7 @@ use std::ptr::{self, NonNull};
 
 use zfs_dmu_sys as sys;
 
+use crate::blocks::{visit_trampoline, BlockPointer, TraverseState, Visit, STOP};
 use crate::error::{check, Error, Result};
 use crate::tx::TxBuilder;
 use crate::types::ObjectInfo;
@@ -142,7 +143,131 @@ impl<'pool> Objset<'pool> {
             os: self,
             next: 0,
             done: false,
+            txg: 0,
         }
+    }
+
+    /// Iterate over the objects whose dnode changed after transaction group
+    /// `txg` (`dmu_object_next` with a birth-txg filter).
+    ///
+    /// This is how incremental `zfs send` and `zfs diff` find what changed:
+    /// a dnode block whose birth txg is older than `txg` cannot contain a
+    /// modified dnode, so whole ranges of objects are skipped without being
+    /// read. The granularity is a block of 32 dnodes, so unchanged
+    /// neighbours of a changed object may be returned too. Freed objects are
+    /// not returned. Reads the on-disk state.
+    pub fn objects_changed_since(&self, txg: u64) -> Objects<'_, 'pool> {
+        Objects {
+            os: self,
+            next: 0,
+            done: false,
+            txg,
+        }
+    }
+
+    /// Offset of the first byte of data at or after `offset` in `object`
+    /// (`SEEK_DATA`, via `dmu_offset_next`), or `None` past the last data.
+    /// The granularity is the object's block size. Waits for dirty data of
+    /// the object to sync first.
+    pub fn next_data(&self, object: u64, offset: u64) -> Result<Option<u64>> {
+        self.offset_next(object, offset, false)
+    }
+
+    /// Offset of the first hole at or after `offset` in `object`
+    /// (`SEEK_HOLE`). There is always a hole at the end of an object.
+    pub fn next_hole(&self, object: u64, offset: u64) -> Result<Option<u64>> {
+        self.offset_next(object, offset, true)
+    }
+
+    fn offset_next(&self, object: u64, offset: u64, hole: bool) -> Result<Option<u64>> {
+        let mut off = offset;
+        let rc =
+            unsafe { sys::dmu_offset_next(self.raw(), object, hole as sys::boolean_t, &mut off) };
+        match rc {
+            0 => Ok(Some(off)),
+            crate::error::libc_errno::ESRCH => Ok(None),
+            e => Err(Error::from_errno("dmu_offset_next", e)),
+        }
+    }
+
+    /// The dataset record behind this objset (`dsl_dataset_phys_t`), read
+    /// through libzpool's `dsl_get_*` accessors.
+    pub fn dataset_info(&self) -> DatasetInfo {
+        let tag = tag_ptr(&self.tag);
+        unsafe {
+            let dp = sys::dmu_objset_pool(self.raw());
+            let ds = sys::dmu_objset_ds(self.raw());
+            sys::dsl_pool_config_enter(dp, tag);
+            let mut prev = [0 as std::os::raw::c_char; 256];
+            let prev_snapshot = if sys::dsl_get_prev_snap(ds, prev.as_mut_ptr()) == 0 {
+                let p = CStr::from_ptr(prev.as_ptr()).to_string_lossy().into_owned();
+                (!p.is_empty()).then_some(p)
+            } else {
+                None
+            };
+            let mut written = 0;
+            let written_bytes = (sys::dsl_get_written(ds, &mut written) == 0).then_some(written);
+            let info = DatasetInfo {
+                id: sys::dsl_get_objsetid(ds),
+                guid: sys::dsl_get_guid(ds),
+                creation_txg: sys::dsl_get_creationtxg(ds),
+                creation_time: sys::dsl_get_creation(ds),
+                referenced_bytes: sys::dsl_get_referenced(ds),
+                logical_referenced_bytes: sys::dsl_get_logicalreferenced(ds),
+                used_bytes: sys::dsl_get_used(ds),
+                unique_bytes: sys::dsl_get_unique(ds),
+                available_bytes: sys::dsl_get_available(ds),
+                compress_ratio_percent: sys::dsl_get_compressratio(ds),
+                // dsl_get_numclones ASSERTs that the dataset is a snapshot.
+                num_clones: if self.is_snapshot() {
+                    sys::dsl_get_numclones(ds)
+                } else {
+                    0
+                },
+                prev_snapshot,
+                written_bytes,
+            };
+            sys::dsl_pool_config_exit(dp, tag);
+            info
+        }
+    }
+
+    /// Walk the block tree of this objset, calling `f` for every block
+    /// pointer born after transaction group `since_txg` (0 = all blocks), in
+    /// pre-order: a parent before its children (`traverse_dataset`).
+    ///
+    /// The traversal reads the on-disk state, so [`Objset::sync`] first to
+    /// include recent changes. On a live objset that keeps being modified,
+    /// blocks can be freed under the traversal (reported as an error);
+    /// traverse a snapshot for a stable view.
+    ///
+    /// `f` runs on the calling thread but inside libzpool: it must not start
+    /// transactions or wait for syncs.
+    pub fn traverse<F>(&self, since_txg: u64, mut f: F) -> Result<()>
+    where
+        F: FnMut(&BlockPointer) -> Visit,
+    {
+        let mut state = TraverseState {
+            f: &mut f,
+            stopped: false,
+            panicked: None,
+        };
+        let rc = unsafe {
+            sys::traverse_dataset(
+                sys::dmu_objset_ds(self.raw()),
+                since_txg,
+                (sys::TRAVERSE_PRE | sys::TRAVERSE_PREFETCH_METADATA) as i32,
+                Some(visit_trampoline),
+                &mut state as *mut TraverseState as *mut c_void,
+            )
+        };
+        if let Some(p) = state.panicked.take() {
+            std::panic::resume_unwind(p);
+        }
+        if state.stopped && rc == STOP {
+            return Ok(());
+        }
+        check("traverse_dataset", rc)
     }
 
     /// Copy the bonus buffer of `object`.
@@ -312,11 +437,44 @@ impl Drop for Objset<'_> {
     }
 }
 
+/// Accounting and history of the dataset behind an objset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatasetInfo {
+    /// Object number of the dataset in the MOS (the objset id of its blocks).
+    pub id: u64,
+    /// Dataset GUID.
+    pub guid: u64,
+    /// Txg in which the dataset (or snapshot) was created.
+    pub creation_txg: u64,
+    /// Creation time, seconds since the epoch.
+    pub creation_time: u64,
+    /// Bytes referenced (allocated, after compression and copies).
+    pub referenced_bytes: u64,
+    /// Bytes referenced before compression.
+    pub logical_referenced_bytes: u64,
+    /// Bytes used by the dataset and its snapshots.
+    pub used_bytes: u64,
+    /// For a snapshot: bytes only it references (freed if it is destroyed).
+    pub unique_bytes: u64,
+    /// Bytes available to the dataset.
+    pub available_bytes: u64,
+    /// Compression ratio, in percent (100 = no gain).
+    pub compress_ratio_percent: u64,
+    /// For a snapshot: number of clones made from it.
+    pub num_clones: u64,
+    /// Full name of the most recent snapshot before this dataset's current
+    /// state, if any.
+    pub prev_snapshot: Option<String>,
+    /// Bytes written since that snapshot (`written` property).
+    pub written_bytes: Option<u64>,
+}
+
 /// Iterator over allocated object numbers, see [`Objset::objects`].
 pub struct Objects<'a, 'pool> {
     os: &'a Objset<'pool>,
     next: u64,
     done: bool,
+    txg: u64,
 }
 
 impl Iterator for Objects<'_, '_> {
@@ -326,7 +484,7 @@ impl Iterator for Objects<'_, '_> {
         if self.done {
             return None;
         }
-        let rc = unsafe { sys::dmu_object_next(self.os.raw(), &mut self.next, 0, 0) };
+        let rc = unsafe { sys::dmu_object_next(self.os.raw(), &mut self.next, 0, self.txg) };
         match rc {
             0 => Some(Ok(self.next)),
             crate::error::libc_errno::ESRCH | crate::error::libc_errno::ENOENT => {

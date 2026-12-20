@@ -697,3 +697,234 @@ fn randomized_zap_against_model() {
         pool = Some(Pool::import(&name, &[dir.path()]).unwrap());
     }
 }
+
+fn new_object_with(os: &zfs_dmu::Objset, data: &[u8], block_size: u32) -> u64 {
+    let mut tx = os.tx();
+    tx.hold_new_object()
+        .hold_new_object_write(0, data.len() as u64);
+    let mut tx = tx.assign().unwrap();
+    let obj = tx
+        .create_object_with(ObjectType::UINT8_DATA, block_size, 0)
+        .unwrap();
+    tx.write(obj, 0, data).unwrap();
+    tx.commit_sync();
+    obj
+}
+
+fn overwrite(os: &zfs_dmu::Objset, obj: u64, off: u64, data: &[u8]) {
+    let mut tx = os.tx();
+    tx.hold_write(obj, off, data.len() as u64);
+    let mut tx = tx.assign().unwrap();
+    tx.write(obj, off, data).unwrap();
+    tx.commit_sync();
+}
+
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    (0..len).map(|_| r.next() as u8).collect()
+}
+
+#[test]
+fn traverse_block_tree() {
+    use zfs_dmu::Visit;
+    let (_dir, pool) = fresh_pool("traverse");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    // 8 incompressible 4 KiB blocks: needs one level of indirection.
+    let obj = new_object_with(&os, &noise(8 * 4096, 1), 4096);
+    let info = os.dataset_info();
+
+    let mut blocks = Vec::new();
+    os.traverse(0, |bp| {
+        blocks.push(bp.clone());
+        Visit::Continue
+    })
+    .unwrap();
+
+    // The objset root comes first (pre-order).
+    assert!(blocks[0].bookmark.is_objset_root());
+    assert!(blocks.iter().all(|b| b.bookmark.objset == info.id));
+    let data: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.bookmark.object == obj && b.bookmark.level == 0 && !b.hole)
+        .collect();
+    assert_eq!(data.len(), 8);
+    // Holes are reported too: the rest of the indirect block's 1024 slots.
+    assert!(blocks
+        .iter()
+        .any(|b| b.bookmark.object == obj && b.hole && b.dvas.is_empty()));
+    for (i, b) in data.iter().enumerate() {
+        assert_eq!(b.bookmark.blkid, i as u64);
+        assert_eq!(b.lsize, 4096);
+        assert!(!b.hole && !b.embedded);
+        assert_eq!(b.object_type, ObjectType::UINT8_DATA);
+        assert!(!b.dvas.is_empty() && b.dvas[0].asize >= 4096);
+        assert!(b.birth_txg > 0 && b.birth_txg <= pool.last_synced_txg());
+        assert_ne!(b.cksum, [0; 4]);
+        assert_eq!(b.checksum.name(), "fletcher4");
+    }
+    let indirect: Vec<_> = blocks
+        .iter()
+        .filter(|b| b.bookmark.object == obj && b.bookmark.level == 1 && !b.hole)
+        .collect();
+    assert_eq!(indirect.len(), 1);
+    assert_eq!(indirect[0].fill, 8);
+    // Metadata (indirect blocks) gets two copies by default.
+    assert_eq!(indirect[0].dvas.len(), 2);
+
+    // SkipChildren and Stop.
+    let mut n = 0;
+    os.traverse(0, |bp| {
+        n += 1;
+        if bp.bookmark.is_objset_root() {
+            Visit::SkipChildren
+        } else {
+            Visit::Continue
+        }
+    })
+    .unwrap();
+    assert_eq!(n, 1);
+    let mut n = 0;
+    os.traverse(0, |_| {
+        n += 1;
+        if n == 3 {
+            Visit::Stop
+        } else {
+            Visit::Continue
+        }
+    })
+    .unwrap();
+    assert_eq!(n, 3);
+
+    // Incremental: only blocks born after `since` are visited.
+    let since = pool.last_synced_txg();
+    overwrite(&os, obj, 3 * 4096, &noise(4096, 2));
+    let mut changed = Vec::new();
+    os.traverse(since, |bp| {
+        if bp.bookmark.object == obj && bp.bookmark.level == 0 && !bp.hole {
+            changed.push(bp.bookmark.blkid);
+        }
+        Visit::Continue
+    })
+    .unwrap();
+    assert_eq!(changed, vec![3]);
+}
+
+#[test]
+fn small_blocks_are_embedded() {
+    let (_dir, pool) = fresh_pool("embedded");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    // 4 KiB of a repeated byte compresses to a few bytes: stored inside the
+    // block pointer (embedded_data feature), no separate block.
+    let obj = new_object_with(&os, &[b'e'; 4096], 4096);
+    let mut found = None;
+    os.traverse(0, |bp| {
+        if bp.bookmark.object == obj && bp.bookmark.level == 0 && !bp.hole {
+            found = Some(bp.clone());
+        }
+        zfs_dmu::Visit::Continue
+    })
+    .unwrap();
+    let bp = found.unwrap();
+    assert!(bp.embedded, "{bp:?}");
+    assert!(bp.dvas.is_empty());
+    assert_eq!(bp.lsize, 4096);
+    assert_eq!(os.read_vec(obj, 0, 4096).unwrap(), vec![b'e'; 4096]);
+}
+
+#[test]
+fn changed_objects_and_seek() {
+    let (_dir, pool) = fresh_pool("changed");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    // 100 objects -> 4 blocks of 32 dnodes.
+    let mut tx = os.tx();
+    for _ in 0..100 {
+        tx.hold_new_object();
+    }
+    let mut tx = tx.assign().unwrap();
+    let objs: Vec<u64> = (0..100)
+        .map(|_| {
+            tx.create_object_with(ObjectType::UINT8_DATA, 4096, 0)
+                .unwrap()
+        })
+        .collect();
+    tx.commit_sync();
+    let since = pool.last_synced_txg();
+    let target = objs[90];
+    overwrite(&os, target, 8192, &noise(4096, 3));
+    overwrite(&os, target, 40960, &noise(4096, 4));
+
+    let changed: Vec<u64> = os
+        .objects_changed_since(since)
+        .map(|o| o.unwrap())
+        .collect();
+    assert!(changed.contains(&target));
+    // Only the dnode block of `target` was rewritten: the first 64 objects
+    // are skipped.
+    assert!(changed.iter().all(|&o| o >= 64), "{changed:?}");
+    assert!(changed.len() <= 32);
+
+    // SEEK_DATA / SEEK_HOLE.
+    assert_eq!(os.next_data(target, 0).unwrap(), Some(8192));
+    assert_eq!(os.next_hole(target, 8192).unwrap(), Some(12288));
+    assert_eq!(os.next_data(target, 12288).unwrap(), Some(40960));
+    assert_eq!(os.next_hole(target, 40960).unwrap(), Some(45056));
+    assert_eq!(os.next_data(target, 45056).unwrap(), None);
+}
+
+#[test]
+fn clones_and_promote() {
+    let (_dir, pool) = fresh_pool("clones");
+    pool.create_objset("base").unwrap();
+    let obj = {
+        let os = pool.open_objset("base").unwrap();
+        new_object_with(&os, &noise(1 << 20, 5), 128 * 1024)
+    };
+    pool.snapshot("base", "s").unwrap();
+    pool.clone_snapshot("base", "s", "clone").unwrap();
+    {
+        let clone = pool.open_objset("clone").unwrap();
+        // Shares everything with the snapshot until written.
+        assert_eq!(clone.read_vec(obj, 0, 16).unwrap(), noise(1 << 20, 5)[..16]);
+        overwrite(&clone, obj, 0, b"clone was here");
+        let base = pool.open_objset("base").unwrap();
+        assert_eq!(base.read_vec(obj, 0, 16).unwrap(), noise(1 << 20, 5)[..16]);
+        // The clone only owns what it rewrote.
+        assert!(clone.dataset_info().written_bytes.unwrap() < 1 << 20);
+    }
+    // The origin snapshot is pinned by the clone...
+    assert!(pool.destroy_snapshot("base", "s").is_err());
+    // ...until the clone is promoted: then base can go away entirely.
+    pool.promote("clone").unwrap();
+    pool.destroy_objset("base").unwrap();
+    let clone = pool.open_objset("clone").unwrap();
+    assert_eq!(clone.read_vec(obj, 0, 14).unwrap(), b"clone was here");
+    drop(clone);
+    let snap = pool.open_objset_readonly("clone@s").unwrap();
+    assert_eq!(snap.read_vec(obj, 0, 16).unwrap(), noise(1 << 20, 5)[..16]);
+}
+
+#[test]
+fn dataset_info_tracks_snapshots() {
+    let (_dir, pool) = fresh_pool("dsinfo");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let before = os.dataset_info();
+    assert_eq!(before.prev_snapshot, None);
+    new_object_with(&os, &noise(256 * 1024, 6), 128 * 1024);
+    let after = os.dataset_info();
+    assert!(after.referenced_bytes >= before.referenced_bytes + 256 * 1024);
+    drop(os);
+    pool.snapshot("os", "a").unwrap();
+    let snap = pool.open_objset_readonly("os@a").unwrap();
+    let si = snap.dataset_info();
+    let os = pool.open_objset("os").unwrap();
+    let oi = os.dataset_info();
+    assert_eq!(oi.prev_snapshot.as_deref(), Some(snap.name()));
+    assert_eq!(oi.written_bytes, Some(0));
+    assert_ne!(si.guid, oi.guid);
+    assert!(si.creation_txg > oi.creation_txg);
+    assert!(si.referenced_bytes >= 256 * 1024);
+}

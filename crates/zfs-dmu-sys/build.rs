@@ -62,6 +62,18 @@ fn main() {
         .allowlist_var("ZFS_IMPORT_.*")
         // DSL: destroying datasets.
         .allowlist_function("dsl_destroy_(head|snapshot)")
+        .allowlist_function("dsl_dataset_(clone|promote)")
+        // Dataset accessors. dsl_dataset_t stays opaque: its layout depends
+        // on ZFS_DEBUG (dmu_buf_user_t), which libzpool may be built with
+        // or without, so never read its fields from Rust.
+        .allowlist_function("dsl_get_.*|dsl_dataset_space")
+        .allowlist_function("dsl_pool_config_(enter|exit)")
+        .opaque_type("dsl_dataset|dsl_pool|dsl_dir")
+        // Block traversal.
+        .allowlist_function("traverse_dataset")
+        .allowlist_type("blkptr_t|zbookmark_phys_t|dnode_phys_t|blkptr_cb_t")
+        .allowlist_var("TRAVERSE_.*")
+        .allowlist_type("zio_checksum|zio_compress|bp_embedded_type_t")
         // TXG.
         .allowlist_function("txg_wait_(synced|open|callbacks)")
         // DMU proper.
@@ -84,6 +96,9 @@ fn main() {
         // Name validation, as zpool(8) and zfs(8) do it.
         .allowlist_function("(pool|entity|dataset|snapshot|zfs_component)_namecheck")
         .allowlist_type("namecheck_err_t")
+        // Pool feature flags (zpool create enables them all).
+        .allowlist_var("spa_feature_table")
+        .allowlist_type("zfeature_info_t|spa_feature_t")
         .allowlist_type("zpool_prop_t|zfs_prop_t|pool_state(_t)?")
         .default_enum_style(bindgen::EnumVariation::Consts)
         .prepend_enum_name(false)
