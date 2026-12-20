@@ -1056,3 +1056,60 @@ fn large_dnodes_hold_big_bonus_buffers() {
     assert_eq!(bonus.len(), max_bonus_len(4096) as usize);
     assert_eq!(&bonus[..meta.len()], &meta[..]);
 }
+
+#[test]
+fn mirror_self_heals_and_scrub_repairs() {
+    use std::os::unix::fs::FileExt;
+    use zfs_dmu::{Layout, VDEV_LABEL_START_SIZE};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = tempfile::tempdir().unwrap();
+    let a = Pool::create_file_vdev(dir.path().join("a"), VDEV_SIZE).unwrap();
+    let b = Pool::create_file_vdev(dir.path().join("b"), VDEV_SIZE).unwrap();
+    let name = format!("heal{}", N.fetch_add(1, Ordering::SeqCst));
+    let pool = Pool::create_with_layout(&name, &[&a, &b], Layout::Mirror).unwrap();
+    let tree = pool.vdev_tree().unwrap();
+    assert_eq!(tree.kind, "root");
+    assert_eq!(tree.children[0].kind, "mirror");
+    assert_eq!(tree.leaves().len(), 2);
+    assert!(tree.walk().iter().all(|v| v.state == "ONLINE"));
+    assert_eq!(pool.scan_status().state, "none");
+
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let data = noise(8 * 4096, 3);
+    let obj = new_object_with(&os, &data, 4096);
+    let dvas: Vec<_> = data_blocks(&os, obj)
+        .into_iter()
+        .map(|bp| bp.dvas[0])
+        .collect();
+    assert_eq!(dvas.len(), 8);
+    drop(os);
+    pool.export().unwrap();
+
+    // Corrupt every data block on one side, behind ZFS's back.
+    let f = std::fs::OpenOptions::new().write(true).open(&b).unwrap();
+    for d in &dvas {
+        f.write_at(&[0xa5; 512], VDEV_LABEL_START_SIZE + d.offset)
+            .unwrap();
+    }
+    drop(f);
+
+    let pool = Pool::import(&name, &[dir.path()]).unwrap();
+    pool.scrub().unwrap();
+    let scan = pool.wait_scan();
+    assert_eq!(scan.function, "scrub");
+    assert_eq!(scan.state, "finished");
+    assert_eq!(scan.errors, 0);
+    assert!(scan.repaired >= 8 * 4096, "{scan:?}");
+    let leaves = pool.vdev_tree().unwrap();
+    let leaves = leaves.leaves();
+    let bad = leaves
+        .iter()
+        .find(|v| v.path.as_deref() == Some(b.to_str().unwrap()))
+        .unwrap();
+    assert_eq!(bad.checksum_errors, 8);
+    let os = pool.open_objset("os").unwrap();
+    assert_eq!(os.read_vec(obj, 0, data.len()).unwrap(), data);
+    drop(os);
+    pool.destroy().unwrap();
+}

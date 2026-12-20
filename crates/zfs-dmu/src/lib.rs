@@ -55,6 +55,7 @@
 
 pub mod blocks;
 mod error;
+mod health;
 mod objset;
 mod pool;
 mod props;
@@ -65,6 +66,7 @@ pub mod zap;
 
 pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
 pub use error::{Error, Result};
+pub use health::{ScanStatus, VdevStatus, VDEV_LABEL_START_SIZE};
 pub use objset::{DatasetInfo, Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
 pub use props::SETTABLE_PROPERTIES;
