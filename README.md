@@ -45,6 +45,10 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`kv`](crates/zfs-dmu/examples/kv.rs) | A persistent key-value CLI: `nix run .#kv -- /tmp/kv put k v`, then `get`, `list`, `del`, `stat` |
 | [`inspect`](crates/zfs-dmu/examples/inspect.rs) | Walk every object and print its dnode, like `zdb -dd` (also on the kv pool: `inspect /tmp/kv kv kv`) |
 | [`concurrency`](crates/zfs-dmu/examples/concurrency.rs) | Many threads committing at once, batched into shared txgs |
+| [`blocks`](crates/zfs-dmu/examples/blocks.rs) | Walk the block tree: DVAs, sizes, compression, checksums, birth txgs, embedded blocks, COW up to the root |
+| [`changes`](crates/zfs-dmu/examples/changes.rs) | What changed since a txg, like `zfs send -i`: birth-txg pruning, changed objects, SEEK_DATA/SEEK_HOLE |
+| [`clones`](crates/zfs-dmu/examples/clones.rs) | Writable clones of a snapshot sharing blocks, space accounting, and `promote` |
+| [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen
 

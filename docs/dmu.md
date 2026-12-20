@@ -237,6 +237,11 @@ The ARC evicts clean buffers under memory pressure, using its adaptive mix of
 recency and frequency. Dirty data cannot be evicted until it has synced, and
 the write throttle (next section) bounds how much of it can accumulate.
 
+*Example: [`bench`](../crates/zfs-dmu/examples/bench.rs) measures the
+difference: reads served by the ARC run several times faster than the same
+reads after the pool is exported and imported again (a cold cache), and an
+empty transaction costs a few microseconds.*
+
 ## 6. Transactions and transaction groups
 
 This is the core of the DMU's design. *Examples:
@@ -369,6 +374,88 @@ base snapshot.
 In the example, the first MiB of an 8 MiB object is overwritten after a
 snapshot. The live objset sees the new bytes, `data@v1` still reads the old
 ones, and both share the 7 untouched MiB.
+
+### Block pointers, seen from Rust
+
+*Example: [`blocks`](../crates/zfs-dmu/examples/blocks.rs).*
+
+`Objset::traverse` wraps `traverse_dataset` and hands every block pointer to a
+closure, decoded into a `BlockPointer`: up to three DVAs
+(`<vdev:offset:allocated size>`), logical and physical size, compression,
+checksum, logical and physical birth txg, fill count, and the bookmark
+(objset, object, level, blkid) saying where in the tree it sits. A run on a
+fresh objset shows the structure from section 2 directly:
+
+```text
+objset root          OBJSET   4096L/ 512P lz4 fletcher4 birth 6 fill 3 <0:0x14a00:0x200> <0:0x100ea00:0x200>
+dnodes  L5 #0        DNODE  131072L/1024P lz4 fletcher4 birth 6 fill 3 ...
+...
+dnodes  L0 #0        DNODE   16384L/ 512P lz4 fletcher4 birth 6 fill 3 ...
+obj 1   L0 #0        ZAP_METADATA 512L/0P lz4 off     birth 5 fill 0 EMBEDDED
+obj 2   L1 #0        UINT8_DATA 131072L/1024P lz4 ...   birth 6 fill 6 (two DVAs)
+obj 2   L0 #0..#5    UINT8_DATA   4096L/4096P off ...   birth 6 fill 1 (one DVA)
+```
+
+Things worth noticing:
+
+- **Metadata has two copies, data one.** Indirect blocks, dnode blocks and
+  the objset root get an extra DVA (`copies` is bumped for metadata).
+- **The meta-dnode is deep.** Its tree has six levels so that 2^48 objects
+  fit, even when only three are allocated. Each level above L0 compresses to
+  1 KiB because it is mostly empty block pointers.
+- **Tiny blocks are embedded.** With the `embedded_data` feature, a block
+  that compresses to 112 bytes or less is stored *inside* the block pointer
+  (no DVA, no checksum). The root ZAP and a 4 KiB block of one repeated
+  byte both end up there.
+- **Fill counts** say how many non-hole L0 blocks (or allocated dnodes)
+  are below a pointer. They let traversal and `dmu_offset_next` skip empty
+  subtrees.
+- **COW moves the whole path.** Rewriting one 4 KiB block gives it a new DVA
+  and birth txg, and also the L1 above it, the dnode block holding its
+  dnode, the six meta-dnode levels, and the objset root.
+
+`traverse_dataset` also reports holes (all-zero block pointers, inside
+indirect blocks that exist) and calls back once per dnode at level -3
+(`ZB_DNODE_LEVEL`) with the dnode block's pointer: filter them with
+`bp.hole` and `bookmark.is_dnode_visit()`. Returning `Visit::SkipChildren`
+prunes a subtree; `Visit::Stop` ends the walk.
+
+Pools are created with every feature this libzpool supports enabled, as
+`zpool create` does (lz4, embedded_data, large_blocks, ...). Without that,
+`spa_create` makes a pool with only the legacy on-disk behaviours: no lz4
+(compression falls back to lzjb) and no embedded blocks.
+
+### Finding what changed
+
+*Example: [`changes`](../crates/zfs-dmu/examples/changes.rs).*
+
+Birth txgs make incremental work cheap. Three tools, from coarse to fine:
+
+- `Objset::objects_changed_since(txg)` (`dmu_object_next` with a txg) skips
+  every dnode *block* not rewritten since `txg`. It returns the objects that
+  share a dnode block with a changed one too (32 dnodes of 512 bytes per
+  16 KiB block), so treat it as a superset.
+- `Objset::traverse(since_txg, ..)` skips every subtree whose birth txg is not
+  newer. This is how `zfs send -i` finds changed blocks: in the example, a
+  2000-object objset with three modified objects needs about 0.4% of the
+  block pointers a full walk visits.
+- `Objset::next_data` / `next_hole` (`dmu_offset_next`) are `SEEK_DATA` /
+  `SEEK_HOLE` inside one object, answered from the indirect blocks without
+  reading data. The object must have no dirty data (sync first).
+
+### Clones
+
+*Example: [`clones`](../crates/zfs-dmu/examples/clones.rs).*
+
+A clone (`Pool::clone_snapshot`, `dsl_dataset_clone`) is a new writable
+dataset whose objset starts as a copy of a snapshot's root block pointer.
+Every block is shared until one side overwrites it, so a clone costs nothing
+until it diverges; `Objset::dataset_info()` (`dsl_get_*`) shows `referenced`
+staying the same while `used`/`unique` grow only with the new blocks.
+The snapshot cannot be destroyed while a clone depends on it.
+`Pool::promote` (`dsl_dataset_promote`) reverses the dependency: the clone
+takes over the snapshot (and those before it), and the old origin becomes
+the clone. This is how you "keep" a clone and drop the original.
 
 ## 8. The ZAP
 
@@ -523,7 +610,11 @@ Limits:
 | `dmu_tx_commit` | `Tx::commit`, `Tx::commit_sync`, `Drop for Tx` | An assigned tx always commits |
 | `dmu_read` | `Objset::read`, `read_vec` | Holes read as zeroes |
 | `dmu_object_info` | `Objset::object_info` → `ObjectInfo` | |
-| `dmu_object_next` | `Objset::objects()` | On-disk state: sync first |
+| `dmu_object_next` | `Objset::objects()`, `objects_changed_since(txg)` | On-disk state: sync first |
+| `dmu_offset_next` | `Objset::next_data`, `next_hole` | `SEEK_DATA` / `SEEK_HOLE`; no dirty data |
+| `traverse_dataset` | `Objset::traverse(since_txg, f)` → `BlockPointer`, `Visit` | Reports holes and level -3 dnode visits |
+| `dsl_dataset_clone` / `dsl_dataset_promote` | `Pool::clone_snapshot` / `Pool::promote` | |
+| `dsl_get_*` under `dsl_pool_config_enter` | `Objset::dataset_info()` → `DatasetInfo` | referenced, used, unique, compressratio, origin... |
 
 Lifetimes encode the ownership rules: a `Tx` cannot outlive its `Objset`, and
 an `Objset` cannot outlive its `Pool`, so a pool cannot be exported while an
@@ -557,6 +648,11 @@ bindings).
   a ZAP is a `VERIFY` failure in libzpool, and so is a write to an object
   freed earlier in the same transaction. The Rust API checks both: holds
   look the object up first, and `Tx` remembers what it freed.
+- **libzpool asserts are live.** The nixpkgs build has `ZFS_DEBUG`, so every
+  `ASSERT` runs, and some internal struct layouts differ from a non-debug
+  build. Never read fields of `dsl_dataset_t`, `dsl_pool_t` and friends:
+  use accessor functions (`dsl_get_*`, `spa_*`). The bindings keep those
+  types opaque for that reason.
 - **`objects()` reads synced state.** Objects allocated in a txg that has not
   synced may be missing from the iteration.
 

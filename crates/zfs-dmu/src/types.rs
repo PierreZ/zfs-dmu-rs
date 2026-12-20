@@ -114,6 +114,11 @@ impl fmt::Debug for ObjectType {
             Self::PLAIN_FILE_CONTENTS => "PLAIN_FILE_CONTENTS",
             Self::DIRECTORY_CONTENTS => "DIRECTORY_CONTENTS",
             Self::MASTER_NODE => "MASTER_NODE",
+            Self(0x0a) => "DNODE",
+            Self(0x0b) => "OBJSET",
+            Self(0x0e) => "DSL_DATASET",
+            Self(0x25) => "USERGROUP_USED",
+            Self(0x2c) => "SA",
             _ => return write!(f, "ObjectType({:#x})", self.0),
         };
         f.write_str(name)

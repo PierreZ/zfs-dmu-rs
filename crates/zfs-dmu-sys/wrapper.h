@@ -16,6 +16,10 @@
 #include <sys/dmu.h>
 #include <sys/zap.h>
 #include <sys/dsl_destroy.h>
+#include <sys/dsl_dataset.h>
+#include <sys/dsl_pool.h>
+#include <sys/dmu_traverse.h>
 #include <libnvpair.h>
 #include <libzutil.h>
 #include <zfs_namecheck.h>
+#include <zfeature_common.h>

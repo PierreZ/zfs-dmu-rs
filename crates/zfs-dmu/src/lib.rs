@@ -53,6 +53,7 @@
 
 #![warn(missing_docs)]
 
+pub mod blocks;
 mod error;
 mod objset;
 mod pool;
@@ -61,8 +62,9 @@ mod tx;
 mod types;
 pub mod zap;
 
+pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
 pub use error::{Error, Result};
-pub use objset::{Objects, Objset};
+pub use objset::{DatasetInfo, Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
 pub use runtime::init;
 pub use tx::{

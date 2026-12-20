@@ -138,6 +138,17 @@ impl Pool {
         root.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &children);
 
         let props = no_cachefile_props();
+        // Like `zpool create`: enable every feature this libzpool knows
+        // (lz4, embedded_data, large_blocks, spacemap_v2, ...). Without
+        // them spa_create makes a pool with only the legacy behaviours.
+        unsafe {
+            let table = &*ptr::addr_of!(sys::spa_feature_table);
+            for f in table.iter() {
+                let uname = CStr::from_ptr(f.fi_uname).to_string_lossy();
+                let key = CString::new(format!("feature@{uname}")).unwrap();
+                sys::fnvlist_add_uint64(props.0, key.as_ptr(), 0);
+            }
+        }
         check("spa_create", unsafe {
             sys::spa_create(
                 cname.as_ptr(),
@@ -337,6 +348,45 @@ impl Pool {
         check("dmu_objset_snapshot_one", unsafe {
             sys::dmu_objset_snapshot_one(fs.as_ptr(), snap.as_ptr())
         })
+    }
+
+    /// Create the objset `<pool>/<clone>` as a writable clone of the
+    /// snapshot `<pool>/<dataset>@<snapshot>`: it starts out sharing every
+    /// block with the snapshot (O(1), no copy), and diverges as it is
+    /// written. The snapshot cannot be destroyed while the clone exists,
+    /// unless the clone is [promoted](Pool::promote).
+    pub fn clone_snapshot(&self, dataset: &str, snapshot: &str, clone: &str) -> Result<()> {
+        let origin = self.dataset_name("dsl_dataset_clone", &format!("{dataset}@{snapshot}"))?;
+        namecheck(
+            "dsl_dataset_clone",
+            "snapshot",
+            sys::snapshot_namecheck,
+            origin.to_str().unwrap(),
+        )?;
+        let target = self.filesystem_name("dsl_dataset_clone", clone)?;
+        check("dsl_dataset_clone", unsafe {
+            sys::dsl_dataset_clone(target.as_ptr(), origin.as_ptr())
+        })
+    }
+
+    /// Promote the clone `<pool>/<clone>`: the snapshots it was cloned from
+    /// (and the ones before) move to the clone, which becomes the origin,
+    /// and the original dataset becomes a clone of it. This is what makes it
+    /// possible to destroy the original dataset afterwards.
+    pub fn promote(&self, clone: &str) -> Result<()> {
+        let name = self.filesystem_name("dsl_dataset_promote", clone)?;
+        let mut conflict = [0 as c_char; 256];
+        let rc = unsafe { sys::dsl_dataset_promote(name.as_ptr(), conflict.as_mut_ptr()) };
+        if rc != 0 {
+            let c = unsafe { CStr::from_ptr(conflict.as_ptr()) };
+            let e = Error::from_errno("dsl_dataset_promote", rc);
+            return Err(if c.to_bytes().is_empty() {
+                e
+            } else {
+                e.with_detail(format!("conflicting snapshot {}", c.to_string_lossy()))
+            });
+        }
+        Ok(())
     }
 
     /// Destroy the objset `<pool>/<name>` (it must have no snapshots and not
