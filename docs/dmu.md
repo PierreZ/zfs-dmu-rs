@@ -96,6 +96,32 @@ Because a parent block stores the checksum of each child, the whole pool is a
 by its parent. Silent corruption is therefore detected, and repaired from
 another copy when one exists.
 
+**Self-healing and scrubs.** *Example:
+[`selfheal`](../crates/zfs-dmu/examples/selfheal.rs).* The example scribbles
+over blocks of a vdev file while the pool is exported, then imports it again:
+
+- On a two-way mirror with one side damaged, every read still returns the
+  right data. A mirror spreads reads over its children. A block read from the
+  bad side fails its checksum, is re-read from the good side, and the bad copy
+  is rewritten (`vs_checksum_errors` and `vs_self_healed` grow on that vdev).
+  Blocks that happened to be read from the good side stay corrupt on the
+  other side: ZFS only checks what it reads.
+- A **scrub** (`spa_scan(POOL_SCAN_SCRUB)`, `Pool::scrub`) reads every copy
+  of every allocated block, by walking the block tree from the uberblock, and
+  repairs whatever has a good copy left. It runs in syncing context, a slice
+  per txg. The example damages even blocks on one side and odd blocks on the
+  other, and the scrub repairs all of them.
+- On a single disk with `copies=1`, a damaged block is lost. The read fails
+  with `ECKSUM`: ZFS never hands out a block whose checksum does not match.
+  With `copies=2` the same damage heals, because the second DVA is another
+  copy on the same disk.
+
+A DVA's offset is relative to the start of the vdev's data area, after the
+two front labels and the boot area (`VDEV_LABEL_START_SIZE`, 4 MiB). On a
+file vdev or a mirror child, the block is at byte `4 MiB + offset`. The
+error counters (`Pool::vdev_tree`, from `spa_get_stats`, the nvlist that
+`zpool status` prints) live in memory and start at zero on each import.
+
 **The uberblock.** The root of the tree is the *uberblock*. Each vdev has four
 copies of the **label** (two at the start of the device, two at the end), and
 each label holds a 128 KiB ring of uberblocks. Every transaction group that
@@ -672,6 +698,8 @@ Limits:
 | `dmu_object_alloc` | `Tx::create_object(_with)` | Needs `hold_new_object` |
 | `dmu_object_alloc_dnsize` | `Tx::create_object_dnsize` | Large dnodes, bonus up to `max_bonus_len(size)` |
 | `dsl_props_set` / `dsl_prop_get_integer` | `Pool::set_property` / `Pool::property` | Allowlist in `SETTABLE_PROPERTIES`, values validated |
+| `spa_get_stats` (vdev tree + `vdev_stat_t`) | `Pool::vdev_tree` → `VdevStatus` | State, read/write/checksum errors, self-healed bytes |
+| `spa_scan(POOL_SCAN_SCRUB)` / `spa_scan_get_stats` | `Pool::scrub`, `scan_status`, `wait_scan` | `wait_scan` forces txg syncs |
 | `metaslab_class_get_alloc`, `ddt_get_pool_dedup_ratio` | `Pool::allocated_bytes`, `Pool::dedup_ratio_percent` | Pool-wide, as of the last synced txg |
 | `zap_create` | `Tx::create_zap` | Needs `hold_new_zap` |
 | `dmu_write` | `Tx::write` | Checked against write holds |

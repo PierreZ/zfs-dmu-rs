@@ -101,6 +101,9 @@ fn main() {
         // Pool-wide space and dedup accounting.
         .allowlist_function("metaslab_class_get_(alloc|space)|spa_(normal|special|dedup)_class|spa_get_dspace|ddt_get_pool_dedup_ratio")
         .opaque_type("metaslab_class|ddt.*")
+        // Pool health: vdev stats, scrub.
+        .allowlist_function("spa_(scan|scan_stop|scan_get_stats|get_stats)")
+        .allowlist_type("vdev_stat_t|pool_scan_stat_t|vdev_state_t|vdev_aux_t|pool_scan_func_t|dsl_scan_state_t")
         // Name validation, as zpool(8) and zfs(8) do it.
         .allowlist_function("(pool|entity|dataset|snapshot|zfs_component)_namecheck")
         .allowlist_type("namecheck_err_t")

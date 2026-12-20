@@ -275,7 +275,7 @@ impl Pool {
         self.with_spa(|spa| unsafe { sys::txg_wait_synced(sys::spa_get_dsl(spa), 0) })
     }
 
-    fn with_spa<T>(&self, f: impl FnOnce(*mut sys::spa_t) -> T) -> T {
+    pub(crate) fn with_spa<T>(&self, f: impl FnOnce(*mut sys::spa_t) -> T) -> T {
         let tag = self as *const Self as *const c_void;
         let mut spa = ptr::null_mut();
         // Cannot fail: the pool is imported for as long as `self` lives.
