@@ -119,20 +119,54 @@ impl Pool {
         if guids.is_empty() {
             return Err(Error::invalid(name, "the pool has no leaf vdev"));
         }
-        let vdevs = NvList::new();
-        for g in &guids {
-            // The keys are only labels; libzpool reads the values.
-            let k = CString::new(g.to_string()).unwrap();
-            vdevs.add_u64(k.as_bytes_with_nul(), *g);
-        }
         let errs = NvList::new();
-        let failed = self.with_spa(|spa| unsafe {
-            match op {
-                Op::Trim { rate } => sys::spa_vdev_trim(spa, vdevs.0, code, rate, 0, 0, errs.0),
-                Op::Initialize => sys::spa_vdev_initialize(spa, vdevs.0, code, errs.0),
+        for g in &guids {
+            let one = NvList::new();
+            // The key is only a label; libzpool reads the value.
+            let k = CString::new(g.to_string()).unwrap();
+            one.add_u64(k.as_bytes_with_nul(), *g);
+            let call = || {
+                let e = NvList::new();
+                let failed = self.with_spa(|spa| unsafe {
+                    match op {
+                        Op::Trim { rate } => sys::spa_vdev_trim(spa, one.0, code, rate, 0, 0, e.0),
+                        Op::Initialize => sys::spa_vdev_initialize(spa, one.0, code, e.0),
+                    }
+                });
+                let mut errno = 0i64;
+                if failed != 0 {
+                    unsafe { sys::nvlist_lookup_int64(e.0, k.as_ptr(), &mut errno) };
+                    if errno == 0 {
+                        errno = 5; // EIO: failed without saying why
+                    }
+                }
+                errno
+            };
+            let mut errno = call();
+            // A pass that just finished or was suspended reports so before
+            // its thread has exited, and libzpool refuses a new start
+            // with EBUSY until it has: retry for a while, unless the
+            // EBUSY comes from a removal or a RAID-Z expansion.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while errno == 16
+                && matches!(cmd, LeafCommand::Start)
+                && !matches!(self.removal_status(), Some(r) if r.is_running())
+                && !matches!(self.raidz_expansion(), Some(r) if r.is_running())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                errno = call();
             }
+            if errno != 0 {
+                unsafe { sys::nvlist_add_int64(errs.0, k.as_ptr(), errno) };
+            }
+        }
+        let failed = guids.iter().any(|g| {
+            let k = CString::new(g.to_string()).unwrap();
+            let mut e = 0i64;
+            unsafe { sys::nvlist_lookup_int64(errs.0, k.as_ptr(), &mut e) == 0 }
         });
-        if failed == 0 {
+        if !failed {
             return Ok(());
         }
         // Report the first leaf's error, with every failing leaf listed.

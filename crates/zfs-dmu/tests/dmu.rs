@@ -3283,6 +3283,12 @@ fn trim_and_initialize() {
         assert!(p.bytes_done >= 32 << 20, "{p:?}");
     }
     let trimmed = du();
+    // A new pass may start right after one finished, even though the old
+    // thread may still be exiting (libzpool says EBUSY until it has).
+    for _ in 0..10 {
+        pool.trim(LeafCommand::Start, 0).unwrap();
+        pool.wait_trim().unwrap();
+    }
     assert!(trimmed + (24 << 20) < written, "{trimmed} vs {written}");
 
     pool.initialize(LeafCommand::Start).unwrap();
