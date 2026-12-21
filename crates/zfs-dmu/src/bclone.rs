@@ -295,7 +295,7 @@ impl Tx<'_> {
             );
         }
 
-        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.os.lock_data(dst_object, dst_offset, len);
         let mut nbps = (len / blksz) as usize;
         let mut bps: Vec<sys::blkptr_t> = vec![unsafe { std::mem::zeroed() }; nbps];
         let rc = unsafe {

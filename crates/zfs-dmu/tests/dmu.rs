@@ -3423,3 +3423,160 @@ fn device_removal_refused_with_raidz() {
     assert!(pool.removal_status().is_none());
     pool.destroy().unwrap();
 }
+
+fn bytes_written(pool: &Pool) -> u64 {
+    let tree = pool.vdev_tree().unwrap();
+    tree.leaves().iter().map(|v| v.bytes_written).sum()
+}
+
+#[test]
+fn logged_whole_blocks_are_written_once() {
+    let (dir, pool) = fresh_pool("indirect");
+    pool.create_objset("os").unwrap();
+    pool.set_property("os", "compression", "off").unwrap();
+    const BS: u64 = 128 << 10;
+    const LEN: u64 = 4 << 20;
+    let cost = |pool: &Pool| {
+        let os = pool.open_objset("os").unwrap();
+        let obj = new_object_with(&os, &vec![1; 2 * BS as usize], BS as u32);
+        warm_up_log(&os, obj);
+        pool.sync();
+        let start = bytes_written(pool);
+        // Unaligned: the partial blocks at both ends are logged with data.
+        let data = noise(LEN as usize, 5);
+        let mut tx = os.tx();
+        tx.hold_write(obj, 1000, LEN);
+        let mut tx = tx.assign().unwrap();
+        tx.write_logged(obj, 1000, &data).unwrap();
+        tx.commit();
+        os.commit_log().unwrap();
+        let committed = bytes_written(pool) - start;
+        pool.sync();
+        assert!(os.read_vec(obj, 1000, LEN as usize).unwrap() == data);
+        (committed, bytes_written(pool) - start)
+    };
+    let (committed, total) = cost(&pool);
+    assert!(committed >= LEN, "the data is on disk after the commit");
+    assert!(total < LEN * 13 / 10, "{total} bytes written for {LEN}");
+    // With a log vdev, the data goes there first, then to its place.
+    let log = Pool::create_file_vdev(dir.path().join("log"), VDEV_SIZE).unwrap();
+    pool.add_class_vdevs(&[log], zfs_dmu::Layout::Stripe, zfs_dmu::VdevClass::Log)
+        .unwrap();
+    let (_, total) = cost(&pool);
+    assert!(total > LEN * 19 / 10, "{total} bytes written for {LEN}");
+}
+
+/// Rewrites and frees racing with the log writing the same blocks out.
+#[test]
+fn logged_blocks_do_not_change_under_the_log() {
+    let (_dir, pool) = fresh_pool("indirect-race");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    const BS: u64 = 32 << 10;
+    const BLOCKS: u64 = 4;
+    let obj = new_object_with(&os, &vec![1; (BS * BLOCKS) as usize], BS as u32);
+    std::thread::scope(|s| {
+        for t in 0..6u64 {
+            let os = &os;
+            s.spawn(move || {
+                for i in 0..300u64 {
+                    let at = (t + i) % BLOCKS * BS;
+                    let mut tx = os.tx();
+                    match (t * 7 + i) % 5 {
+                        0 => {
+                            tx.hold_free(obj, at, BS);
+                            tx.assign().unwrap().free_range(obj, at, BS).unwrap();
+                        }
+                        1 => {
+                            tx.hold_write(obj, at, BS);
+                            let mut tx = tx.assign().unwrap();
+                            tx.modify_block(obj, at, |_, b| b.fill(t as u8)).unwrap();
+                        }
+                        _ => {
+                            tx.hold_write(obj, at, BS);
+                            let mut tx = tx.assign().unwrap();
+                            let data = noise(BS as usize, t * 1000 + i + 1);
+                            tx.write_logged(obj, at, &data).unwrap();
+                        }
+                    }
+                    if i % 2 == 0 {
+                        os.commit_log().unwrap();
+                    }
+                }
+            });
+        }
+    });
+    pool.sync();
+    // Every checksum on the disk is right.
+    pool.scrub().unwrap();
+    assert_eq!(pool.wait_scan().errors, 0);
+}
+
+/// Runs in a child process, see `indirect_records_are_replayed`.
+#[test]
+#[ignore]
+fn indirect_crash_child() {
+    let Ok(dir) = std::env::var("ZFS_DMU_INDIRECT_CHILD") else {
+        return;
+    };
+    let vdev = Pool::create_file_vdev(format!("{dir}/vdev0"), VDEV_SIZE).unwrap();
+    let pool = Pool::create("indirectcrash", &[vdev]).unwrap();
+    pool.create_objset("plain").unwrap();
+    pool.create_encrypted_objset("crypt", zfs_dmu::Encryption::Aes256Gcm, &[7; 32])
+        .unwrap();
+    let plain = pool.open_objset("plain").unwrap();
+    let crypt = pool.open_objset("crypt").unwrap();
+    let mut objects = Vec::new();
+    for os in [&plain, &crypt] {
+        let ty = if os.is_encrypted() {
+            ObjectType::UINT8_ENC_DATA
+        } else {
+            ObjectType::UINT8_DATA
+        };
+        let mut tx = os.tx();
+        tx.hold_new_object();
+        let mut tx = tx.assign().unwrap();
+        let obj = tx.create_object_with(ty, 65536, 0).unwrap();
+        tx.commit_sync();
+        warm_up_log(os, obj);
+        objects.push(obj);
+    }
+    assert_eq!(objects, [2, 2]);
+    pool.freeze(); // only the log reaches the disk from here
+    for os in [&plain, &crypt] {
+        let mut tx = os.tx();
+        tx.hold_write(2, 0, 1 << 20);
+        let mut tx = tx.assign().unwrap();
+        tx.write_logged(2, 100, &noise(500_000, 8)).unwrap();
+        // A block of zeroes is a hole, even in the log.
+        tx.write_logged(2, 10 * 65536, &[0; 65536]).unwrap();
+        tx.write_logged(2, 11 * 65536, &[9; 65536]).unwrap();
+        tx.commit();
+        os.commit_log().unwrap();
+    }
+    std::process::abort();
+}
+
+#[test]
+fn indirect_records_are_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "indirect_crash_child"])
+        .env("ZFS_DMU_INDIRECT_CHILD", dir.path())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "the child aborts");
+    let pool = Pool::import("indirectcrash", &[dir.path()]).unwrap();
+    pool.load_key("crypt", &[7; 32]).unwrap();
+    for name in ["plain", "crypt"] {
+        let os = pool.open_objset(name).unwrap();
+        // 6 whole blocks and 2 ends, then one block twice.
+        assert_eq!(os.replayed_records(), 10, "{name}");
+        assert!(os.read_vec(2, 100, 500_000).unwrap() == noise(500_000, 8));
+        assert!(os.read_vec(2, 10 * 65536, 65536).unwrap() == [0; 65536]);
+        assert!(os.read_vec(2, 11 * 65536, 65536).unwrap() == [9; 65536]);
+    }
+    pool.destroy().unwrap();
+}

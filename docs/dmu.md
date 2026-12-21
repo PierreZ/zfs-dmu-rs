@@ -756,7 +756,16 @@ Things to know:
   at once and nothing is durable before the txg syncs. The `classes`
   example shows 200 commits in 3 ms.
 - **`WR_NEED_COPY` records carry the data as of the commit**, not as of the
-  write. A later unlogged write to the same range ends up in the log.
+  write. A later unlogged write to the same range ends up in the log. If the
+  range was freed meanwhile, the log gets zeroes.
+- **`WR_INDIRECT` avoids writing the data twice.** `write_logged` uses it for
+  whole blocks of at least 32 KiB, following ZFS's own policy
+  (`zil_write_state`), and not when there is a log vdev. `dmu_sync` writes the
+  block at once from its dbuf, and the txg later only adopts the block
+  pointer. The block must not change or be freed during that I/O: the ZPL has
+  range locks for this, and this crate a smaller version (`ranges.rs`). The
+  price is on the read side of a crash: if such a block is unreadable, the
+  replay stops there, before this crate has a say.
 
 ## 7. Copy-on-write, snapshots and space
 
@@ -1264,7 +1273,7 @@ Limits:
 | `zfs_dirty_data_max`, `zfs_delay_*`, `zfs_txg_timeout` | `zfs_dmu::tunables` | Process-wide, like module parameters |
 | `dmu_tx_commit` | `Tx::commit`, `Tx::commit_sync`, `Drop for Tx` | An assigned tx always commits |
 | `zil_open` + `zil_replay` / `zil_close` | `Pool::open_objset` / `Drop for Objset` | Replays `TX_WRITE` records; `Objset::replayed_records` |
-| `zil_itx_create` + `zil_itx_assign` | `Tx::write_logged` | `WR_COPIED` or `WR_NEED_COPY` |
+| `zil_itx_create` + `zil_itx_assign` | `Tx::write_logged` | `WR_COPIED`, `WR_NEED_COPY`, or `WR_INDIRECT` for whole large blocks |
 | `spa_freeze` | `Pool::freeze` | Crash tests: only the intent log reaches the disk from here |
 | `zil_commit` | `Objset::commit_log` | Durable without waiting for the txg |
 | `dmu_read` | `Objset::read`, `read_vec` | Holes read as zeroes |

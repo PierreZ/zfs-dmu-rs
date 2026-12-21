@@ -5,7 +5,9 @@
 //! 2. the cost of a durable append: one intent log write, versus a whole
 //!    transaction group;
 //! 3. group commit: more writers share the log writes;
-//! 4. a crash: a child process is killed after a sync, before its
+//! 4. write amplification: the bytes that reach the disk for each byte
+//!    appended;
+//! 5. a crash: a child process is killed after a sync, before its
 //!    transaction group reached the disk. Opening the store finds the
 //!    records again.
 //!
@@ -152,6 +154,42 @@ fn group_commit(pool: &Pool) -> Result<()> {
     Ok(())
 }
 
+fn amplification(pool: &Pool) -> Result<()> {
+    println!("== 4. bytes written to the disk per byte appended, every append synced");
+    let written = || -> Result<u64> {
+        pool.sync();
+        let tree = pool.vdev_tree()?;
+        Ok(tree.leaves().iter().map(|v| v.bytes_written).sum())
+    };
+    // Compression must not hide anything: xorshift noise.
+    let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut noise = Vec::new();
+    while noise.len() < 1 << 20 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        noise.extend_from_slice(&x.to_le_bytes());
+    }
+    let store = ChunkStore::create(pool, "amplification", Options::default())?;
+    for kib in [4, 64, 256, 1000] {
+        let c = store.create_chunk()?;
+        store.append(c, b"warm up")?;
+        store.sync(c)?;
+        let before = written()?;
+        let record = &noise[..kib << 10];
+        let n = (16 << 20) / record.len();
+        for _ in 0..n {
+            store.append(c, record)?;
+            store.sync(c)?;
+        }
+        let ratio = (written()? - before) as f64 / (n * record.len()) as f64;
+        println!("  {kib:>4} KiB appends: {ratio:.2}");
+        store.delete(c)?;
+    }
+    println!();
+    Ok(())
+}
+
 fn crash_child(dir: &Path) -> Result<()> {
     let vdev = Pool::create_file_vdev(dir.join("crash"), 256 << 20)?;
     let pool = Pool::create("logstore-crash", &[vdev])?;
@@ -172,7 +210,7 @@ fn crash_child(dir: &Path) -> Result<()> {
 }
 
 fn crash(dir: &Path) -> Result<()> {
-    println!("== 4. a crash");
+    println!("== 5. a crash");
     let status = Command::new(std::env::current_exe().unwrap())
         .arg("--crash-child")
         .arg(dir)
@@ -211,6 +249,7 @@ fn main() -> Result<()> {
     rolling(&pool)?;
     latency(&pool)?;
     group_commit(&pool)?;
+    amplification(&pool)?;
     pool.destroy()?;
     crash(dir.path())
 }
