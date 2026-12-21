@@ -11,7 +11,8 @@ Every concept below links to a runnable example. Run any of them with
 - [1. Where the DMU sits](#1-where-the-dmu-sits)
 - [2. From disks to a tree of blocks: the SPA](#2-from-disks-to-a-tree-of-blocks-the-spa)
 - [3. Objects and dnodes](#3-objects-and-dnodes)
-- [4. Object sets](#4-object-sets), [properties](#properties)
+- [4. Object sets](#4-object-sets), [properties](#properties),
+  [native encryption](#native-encryption)
 - [5. dbufs and the ARC](#5-dbufs-and-the-arc)
 - [6. Transactions and transaction groups](#6-transactions-and-transaction-groups), [the intent log](#the-intent-log-zil)
 - [7. Copy-on-write, snapshots and space](#7-copy-on-write-snapshots-and-space):
@@ -283,6 +284,39 @@ Dataset space accounting (`used`, `referenced`) charges every reference to a
 block, deduplicated or not. Only pool-wide allocation (`Pool::allocated_bytes`,
 `metaslab_class_get_alloc`) and the dedup ratio (`Pool::dedup_ratio_percent`)
 show what dedup saved.
+
+### Native encryption
+
+*Example: [`encryption`](../crates/zfs-dmu/examples/encryption.rs).*
+
+ZFS encrypts below the dbufs, in the write pipeline (`zio_encrypt`), one
+block at a time. Through an owned objset you read and write plaintext; the
+disk gets AES-CCM or AES-GCM ciphertext. Each encrypted dataset has a random
+*master key*, stored in the MOS wrapped by the user's *wrapping key*.
+Loading the wrapping key (`spa_keystore_load_wkey`, `Pool::load_key`)
+unwraps the master key into an in-memory keystore. Until then
+`dmu_objset_own(..., decrypt = B_TRUE, ...)` fails with `EACCES`. Keys are
+never persistent: after an import every encrypted objset is locked again.
+`Pool::create_encrypted_objset` takes a raw 32-byte wrapping key (what `zfs`
+derives from a passphrase with PBKDF2), and `Pool::property` reads
+`encryption`, `keystatus` and `keyformat` from the dataset's crypto key
+object (`dsl_dataset_crypt_stats`), since they are not stored properties.
+
+**Not every block is encrypted.** `dmu_write_policy` encrypts a block only if
+its object type says so: the `ot_encrypt` column of `dmu_ot[]` for legacy
+types, the `DMU_OT_ENCRYPTED` bit for new ones (`DMU_OT_IS_ENCRYPTED`).
+Blocks of other types are only *authenticated*: stored in plaintext, with a
+MAC in the block pointer. The ZPL's file contents, directories and SA
+objects are encrypted types. `DMU_OTN_UINT8_DATA` and `DMU_OTN_ZAP_METADATA`
+are not. libzpool accepts them in an encrypted objset without a word, and
+the example shows what that means: those bytes sit on disk in clear text.
+The safe API refuses non-encrypting types in an encrypted objset
+(`ObjectType::is_encrypted`), offers the `*_ENC_*` variants, gives encrypted
+objsets an encrypted root ZAP, and uses an encrypted bonus type there
+(bonus buffers are encrypted inside the dnode block only if their own type
+is). `BlockPointer::encrypted` and `authenticated` decode `BP_USES_CRYPT`.
+An encrypted block pointer has only two DVAs: the third slot holds the salt
+and IV, and the last two checksum words are the MAC.
 
 ## 5. dbufs and the ARC
 
@@ -875,6 +909,9 @@ Limits:
 | `dsl_dataset_clone` / `dsl_dataset_promote` | `Pool::clone_snapshot` / `Pool::promote` | |
 | `dsl_dataset_rollback` | `Pool::rollback` | Latest snapshot only; dataset must be closed |
 | `dsl_dir_rename` / `dsl_dataset_rename_snapshot` | `Pool::rename` / `Pool::rename_snapshot` | Refused while open |
+| `dmu_objset_create` with `dsl_crypto_params_t` | `Pool::create_encrypted_objset` | Raw 32-byte wrapping key |
+| `spa_keystore_load_wkey` / `spa_keystore_unload_wkey` | `Pool::load_key` / `Pool::unload_key` | `EACCES` on a wrong key, `EBUSY` while open |
+| `DMU_OT_IS_ENCRYPTED` | `ObjectType::is_encrypted`, `Objset::is_encrypted` | Other types are refused in encrypted objsets |
 | `dmu_objset_find` | `Pool::datasets`, `Pool::snapshots` → `Snapshot` | Snapshots oldest first |
 | `dsl_get_*` under `dsl_pool_config_enter` | `Objset::dataset_info()` → `DatasetInfo` | referenced, used, unique, compressratio, origin... |
 
@@ -923,6 +960,15 @@ bindings).
   build. Never read fields of `dsl_dataset_t`, `dsl_pool_t` and friends:
   use accessor functions (`dsl_get_*`, `spa_*`). The bindings keep those
   types opaque for that reason.
+- **Encrypted objsets store some types in plaintext.** See
+  [native encryption](#native-encryption): only types with
+  `DMU_OT_IS_ENCRYPTED` are encrypted, the rest is authenticated only. The
+  Rust API refuses those types in encrypted objsets.
+- **A new ZAP needs a ZAP hold.** `zap_create` dirties the new object's first
+  block, which `dmu_tx_hold_bonus(DMU_NEW_OBJECT)` does not cover: libzpool
+  aborts with "dirtying dbuf ... but not tx_held". Hold it with
+  `dmu_tx_hold_zap(tx, DMU_NEW_OBJECT, B_TRUE, NULL)` (`hold_new_zap`). The
+  Rust API keeps object and ZAP reservations apart.
 - **`objects()` reads synced state.** Objects allocated in a txg that has not
   synced may be missing from the iteration.
 

@@ -127,6 +127,7 @@ pub struct TxBuilder<'os> {
     tx: NonNull<sys::dmu_tx_t>,
     holds: Vec<Hold>,
     new_objects: u32,
+    new_zaps: u32,
     error: Option<Error>,
     netfree: bool,
 }
@@ -139,6 +140,7 @@ impl<'os> TxBuilder<'os> {
             tx: NonNull::new(tx).expect("dmu_tx_create returned NULL"),
             holds: Vec::new(),
             new_objects: 0,
+            new_zaps: 0,
             error: None,
             netfree: false,
         }
@@ -312,7 +314,7 @@ impl<'os> TxBuilder<'os> {
     /// reservation.
     pub fn hold_new_zap(&mut self) -> &mut Self {
         self.hold_zap_target(Target::New, true, None);
-        self.new_objects += 1;
+        self.new_zaps += 1;
         self
     }
 
@@ -354,6 +356,7 @@ impl<'os> TxBuilder<'os> {
             tx: me.tx,
             holds: unsafe { ptr::read(&me.holds) },
             new_objects_left: me.new_objects,
+            new_zaps_left: me.new_zaps,
             created: Vec::new(),
             created_zaps: Vec::new(),
             freed: Vec::new(),
@@ -377,6 +380,7 @@ pub struct Tx<'os> {
     tx: NonNull<sys::dmu_tx_t>,
     holds: Vec<Hold>,
     new_objects_left: u32,
+    new_zaps_left: u32,
     created: Vec<u64>,
     created_zaps: Vec<u64>,
     freed: Vec<u64>,
@@ -421,10 +425,25 @@ impl<'os> Tx<'os> {
         if self.new_objects_left == 0 {
             return Err(Error::invalid(
                 op,
-                "no new object reserved (TxBuilder::hold_new_object / hold_new_zap)",
+                "no new object reserved (TxBuilder::hold_new_object)",
             ));
         }
         self.new_objects_left -= 1;
+        Ok(())
+    }
+
+    // A ZAP needs its own reservation: zap_create dirties the new object's
+    // first block, which only `dmu_tx_hold_zap(DMU_NEW_OBJECT)` covers. A
+    // plain `hold_new_object` (a bonus hold) is not enough, and libzpool
+    // would abort with "dirtying dbuf ... but not tx_held".
+    fn take_new_zap(&mut self, op: &'static str) -> Result<()> {
+        if self.new_zaps_left == 0 {
+            return Err(Error::invalid(
+                op,
+                "no new ZAP reserved (TxBuilder::hold_new_zap)",
+            ));
+        }
+        self.new_zaps_left -= 1;
         Ok(())
     }
 
@@ -461,6 +480,7 @@ impl<'os> Tx<'os> {
     ) -> Result<u64> {
         const OP: &str = "dmu_object_alloc";
         ty.validate_alloc(OP)?;
+        self.check_encrypted_type(OP, ty)?;
         if ty.is_zap() {
             // An object of a ZAP type that zap_create did not initialize
             // would pass the ZAP hold checks and then fail every ZAP call.
@@ -491,8 +511,12 @@ impl<'os> Tx<'os> {
             ));
         }
         self.take_new_object(OP)?;
+        // The bonus buffer is encrypted with the dnode block only if its
+        // own type is an encrypting one.
         let bonus_type = if bonus_len == 0 {
             ObjectType::NONE
+        } else if self.os.is_encrypted() {
+            ObjectType::UINT8_ENC_METADATA
         } else {
             ObjectType::UINT8_METADATA
         };
@@ -511,6 +535,22 @@ impl<'os> Tx<'os> {
         Ok(obj)
     }
 
+    /// In an encrypted objset, refuse a type whose blocks would be written
+    /// in plaintext: libzpool accepts it silently, and only authenticates
+    /// such blocks.
+    fn check_encrypted_type(&self, op: &'static str, ty: ObjectType) -> Result<()> {
+        if self.os.is_encrypted() && !ty.is_encrypted() {
+            return Err(Error::invalid(
+                op,
+                format!(
+                    "{ty:?} is not encrypted on disk, even in an encrypted objset: \
+                     use an ObjectType::*_ENC_* type"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new, empty ZAP object (a "micro ZAP", upgraded to a "fat
     /// ZAP" automatically as it grows). Returns its object number.
     pub fn create_zap(&mut self, ty: ObjectType) -> Result<u64> {
@@ -518,7 +558,8 @@ impl<'os> Tx<'os> {
         if !ty.is_zap() {
             return Err(Error::invalid(OP, format!("{ty:?} is not a ZAP type")));
         }
-        self.take_new_object(OP)?;
+        self.check_encrypted_type(OP, ty)?;
+        self.take_new_zap(OP)?;
         let obj =
             unsafe { sys::zap_create(self.os.raw(), ty.0, sys::DMU_OT_NONE, 0, self.tx.as_ptr()) };
         self.created.push(obj);

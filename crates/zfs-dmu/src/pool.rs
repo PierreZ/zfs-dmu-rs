@@ -479,20 +479,21 @@ impl Drop for Pool {
 
 /// `dmu_objset_create` callback: runs in syncing context, inside the
 /// transaction that creates the objset.
-unsafe extern "C" fn create_root_zap(
+pub(crate) unsafe extern "C" fn create_root_zap(
     os: *mut sys::objset_t,
-    _arg: *mut c_void,
+    arg: *mut c_void,
     _cr: *mut sys::cred_t,
     tx: *mut sys::dmu_tx_t,
 ) {
-    let rc = sys::zap_create_claim(
-        os,
-        ROOT_ZAP,
-        crate::ObjectType::ROOT_ZAP.0,
-        sys::DMU_OT_NONE,
-        0,
-        tx,
-    );
+    // A non-null argument means an encrypted objset (see crypto.rs): its
+    // root ZAP must be of an encrypting type, or its keys would be stored
+    // in plaintext.
+    let ty = if arg.is_null() {
+        crate::ObjectType::ROOT_ZAP
+    } else {
+        crate::ObjectType::ENC_ROOT_ZAP
+    };
+    let rc = sys::zap_create_claim(os, ROOT_ZAP, ty.0, sys::DMU_OT_NONE, 0, tx);
     // Same as the ZPL creating its master node: this cannot fail in a fresh
     // objset, and there is no way to report an error from syncing context.
     assert_eq!(rc, 0, "zap_create_claim of the root ZAP failed");

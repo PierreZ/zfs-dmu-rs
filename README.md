@@ -51,6 +51,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`clones`](crates/zfs-dmu/examples/clones.rs) | Writable clones of a snapshot sharing blocks, space accounting, and `promote` |
 | [`rollback`](crates/zfs-dmu/examples/rollback.rs) | Listing snapshots, rolling a dataset back (and further back), renaming datasets and snapshots |
 | [`properties`](crates/zfs-dmu/examples/properties.rs) | `zfs set` from the DMU's side: compression algorithms compared, checksums, `copies`, dedup |
+| [`encryption`](crates/zfs-dmu/examples/encryption.rs) | Native encryption: what the disk sees, which object types are (not) encrypted, loading and unloading keys |
 | [`dnodes`](crates/zfs-dmu/examples/dnodes.rs) | Large dnodes: per-object metadata in the bonus buffer instead of a data block, and what it buys |
 | [`selfheal`](crates/zfs-dmu/examples/selfheal.rs) | Corrupt vdev files behind ZFS's back: mirror reads self-heal, a scrub repairs the rest, `copies=1` versus `copies=2` |
 | [`replicate`](crates/zfs-dmu/examples/replicate.rs) | `zfs send \| zfs receive` between two pools: full and incremental streams, decoded record by record |

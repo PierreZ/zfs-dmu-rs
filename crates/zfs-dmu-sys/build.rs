@@ -64,6 +64,11 @@ fn main() {
         .allowlist_function("dsl_destroy_(head|snapshot)")
         .allowlist_function("dsl_dataset_(clone|promote|hold|rele|long_held|rollback|rename_snapshot)|dsl_dir_rename")
         .allowlist_var("DS_FIND_.*")
+        // Native encryption.
+        .allowlist_function("dsl_crypto_params_(create_nvlist|free)|spa_keystore_(load|unload)_wkey|dsl_dataset_crypt_stats")
+        .allowlist_type("dsl_crypto_params_t|dcp_cmd_t|zio_encrypt|zfs_keyformat_t")
+        .allowlist_var("WRAPPING_KEY_LEN|DMU_OT_ENCRYPTED|dmu_ot")
+        .allowlist_type("dmu_object_type_info_t")
         // Dataset accessors. dsl_dataset_t stays opaque: its layout depends
         // on ZFS_DEBUG (dmu_buf_user_t), which libzpool may be built with
         // or without, so never read its fields from Rust.

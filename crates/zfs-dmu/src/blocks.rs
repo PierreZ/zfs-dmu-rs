@@ -106,6 +106,14 @@ pub struct BlockPointer {
     pub embedded: bool,
     /// Deduplicated.
     pub dedup: bool,
+    /// Encrypted (`BP_IS_ENCRYPTED`): a level-0 block of an encrypting type
+    /// in an encrypted objset. The last two words of [`cksum`](Self::cksum)
+    /// are then the MAC, and the third DVA slot holds the salt and IV.
+    pub encrypted: bool,
+    /// Authenticated only (`BP_IS_AUTHENTICATED`): a level-0 block of a
+    /// non-encrypting type in an encrypted objset, stored in plaintext with
+    /// a MAC.
+    pub authenticated: bool,
     /// Big-endian when 0, little-endian when 1.
     pub little_endian: bool,
 }
@@ -183,10 +191,22 @@ impl BlockPointer {
         } else {
             ((bits(prop, 0, 16) + 1) << 9, (bits(prop, 16, 16) + 1) << 9)
         };
+        // BP_USES_CRYPT, then BP_IS_ENCRYPTED / BP_IS_AUTHENTICATED: only
+        // level-0 blocks are encrypted or authenticated, depending on
+        // their type; indirect blocks of an encrypted objset carry a MAC
+        // of their children instead.
+        let object_type = ObjectType(bits(prop, 48, 8) as u32);
+        let level = bits(prop, 56, 5) as u8;
+        let uses_crypt = !embedded && bits(prop, 61, 1) == 1;
+        let encrypted = uses_crypt && level == 0 && object_type.is_encrypted();
+        let authenticated = uses_crypt && level == 0 && !object_type.is_encrypted();
         let dvas = if embedded {
             Vec::new()
         } else {
-            bp.blk_dva
+            // An encrypted block pointer has at most two DVAs: the third
+            // slot holds the salt and part of the IV.
+            let n = if encrypted { 2 } else { 3 };
+            bp.blk_dva[..n]
                 .iter()
                 .filter(|d| d.dva_word != [0, 0])
                 .map(|d| Dva {
@@ -212,14 +232,19 @@ impl BlockPointer {
                 level: zb.zb_level,
                 blkid: zb.zb_blkid,
             },
-            object_type: ObjectType(bits(prop, 48, 8) as u32),
-            level: bits(prop, 56, 5) as u8,
+            object_type,
+            level,
             lsize,
             psize,
             dvas,
             birth_txg: birth,
             physical_birth_txg: physical,
-            fill: bp.blk_fill,
+            // The upper half of blk_fill holds the rest of the IV.
+            fill: if encrypted {
+                bp.blk_fill & 0xffff_ffff
+            } else {
+                bp.blk_fill
+            },
             checksum: Checksum(if embedded {
                 sys::ZIO_CHECKSUM_OFF as u8
             } else {
@@ -230,6 +255,8 @@ impl BlockPointer {
             hole,
             embedded,
             dedup: bits(prop, 62, 1) == 1,
+            encrypted,
+            authenticated,
             little_endian: bits(prop, 63, 1) == 1,
         }
     }
