@@ -11,12 +11,15 @@ Every concept below links to a runnable example. Run any of them with
 - [1. Where the DMU sits](#1-where-the-dmu-sits)
 - [2. From disks to a tree of blocks: the SPA](#2-from-disks-to-a-tree-of-blocks-the-spa)
 - [3. Objects and dnodes](#3-objects-and-dnodes)
-- [4. Object sets](#4-object-sets)
+- [4. Object sets](#4-object-sets), [properties](#properties)
 - [5. dbufs and the ARC](#5-dbufs-and-the-arc)
-- [6. Transactions and transaction groups](#6-transactions-and-transaction-groups)
-- [7. Copy-on-write, snapshots and space](#7-copy-on-write-snapshots-and-space)
+- [6. Transactions and transaction groups](#6-transactions-and-transaction-groups), [the intent log](#the-intent-log-zil)
+- [7. Copy-on-write, snapshots and space](#7-copy-on-write-snapshots-and-space):
+  [block pointers](#block-pointers-seen-from-rust),
+  [finding what changed](#finding-what-changed), [clones](#clones),
+  [send streams](#send-streams)
 - [8. The ZAP](#8-the-zap)
-- [9. The bonus buffer](#9-the-bonus-buffer)
+- [9. The bonus buffer](#9-the-bonus-buffer), [large dnodes](#large-dnodes)
 - [10. How the ZPL, zvols and Lustre use the DMU](#10-how-the-zpl-zvols-and-lustre-use-the-dmu)
 - [11. Running kernel code in userspace: libzpool](#11-running-kernel-code-in-userspace-libzpool)
 - [12. The DMU API, and its Rust mapping](#12-the-dmu-api-and-its-rust-mapping)
@@ -729,7 +732,9 @@ Looking at real consumers is the best way to learn the idioms.
   `zfs_write` is a good read: it declares holds, assigns with the throttle,
   writes, updates the SA, logs to the ZIL, and commits.
 - **ZVOL** (`module/zfs/zvol.c`): one data object (object 1) holding the whole
-  block device, plus a ZAP for properties.
+  block device, plus a ZAP for properties. Its intent log code
+  (`zvol_log_write`, `zvol_replay_write`, `zvol_get_data`) is the smallest
+  complete ZIL consumer, and the model for `Tx::write_logged` here.
 - **Lustre's OSD-ZFS** (`lustre/osd-zfs` in the Lustre tree): a production
   object store that uses the DMU directly, the closest thing to what this
   repository does. Its idioms:
@@ -778,9 +783,18 @@ Limits:
 - **No stable ABI.** libzpool's interface changes between OpenZFS releases. The
   bindings are generated at build time against the headers found through
   `pkg-config`, and the flake pins one version (2.4.5).
-- **`abort()` on misuse.** libzpool keeps the kernel's `VERIFY`s. A violated
-  invariant aborts the whole process. The safe API validates arguments to
-  avoid this.
+- **`abort()` on misuse.** libzpool keeps the kernel's `VERIFY`s, and the
+  nixpkgs build is a debug build (`ZFS_DEBUG`), so its `ASSERT`s run too. A
+  violated invariant aborts the whole process. The safe API validates
+  arguments to avoid this.
+- **Debug struct layouts.** Some internal structures (`dsl_dataset_t`, for
+  one) have extra fields in a debug build, and the installed headers do not
+  say which build you have. Reading their fields from another language gives
+  garbage. Use the accessor functions (`dsl_get_*`, `spa_*`, `dmu_objset_*`).
+- **Missing headers.** `sys/zfs_ioctl.h` is not installed, and the headers
+  that include it (`sys/dmu_objset.h`, `sys/dmu_impl.h`, `sys/spa_impl.h`)
+  cannot be used. The few things needed from them are declared by hand, for
+  example the send stream record, which is passed through as opaque bytes.
 - **One process per pool.** Nothing prevents two processes, or a process and
   the kernel module, from importing the same pool at once, and doing so
   corrupts it. Multi-modifier protection (MMP) exists for shared storage but is

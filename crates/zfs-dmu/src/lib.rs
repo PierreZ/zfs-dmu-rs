@@ -13,6 +13,22 @@
 //!
 //! See `docs/dmu.md` in the repository for an explanation of the DMU itself.
 //!
+//! # Map
+//!
+//! * [`Pool`]: create, import, export and destroy pools; objsets, snapshots,
+//!   clones and promote; dataset properties ([`Pool::set_property`]); send
+//!   streams ([`Pool::send`], [`Pool::receive`]); vdev health and scrubs
+//!   ([`Pool::vdev_tree`], [`Pool::scrub`]).
+//! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
+//!   [`Objset::object_info`], object and ZAP iteration, block tree traversal
+//!   ([`Objset::traverse`]), change detection, the intent log
+//!   ([`Objset::commit_log`]).
+//! * [`TxBuilder`] then [`Tx`]: declare holds, assign, then create objects
+//!   and ZAPs, write ([`Tx::write`], [`Tx::write_logged`],
+//!   [`Tx::modify_block`]), free, update ZAPs and bonus buffers, commit.
+//! * [`blocks`]: decoded block pointers. [`zap`]: ZAP entries.
+//! * [`sys`]: the raw libzpool bindings, for everything else.
+//!
 //! # Example
 //!
 //! ```no_run
