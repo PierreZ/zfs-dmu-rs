@@ -63,7 +63,7 @@ impl Pool {
 
     /// Add `vdevs` as new top-level vdevs of an allocation class
     /// (`zpool add <pool> special|dedup|log ...`): `layout` arranges them
-    /// as for [`Pool::add_vdevs`] (a log cannot be RAID-Z). See
+    /// as for [`Pool::add_vdevs`] (a log can only be a disk or a mirror). See
     /// [`VdevClass`] for what goes where, and [`Pool::class_allocated`].
     pub fn add_class_vdevs<P: AsRef<Path>>(
         &self,
@@ -72,8 +72,13 @@ impl Pool {
         class: VdevClass,
     ) -> Result<()> {
         const OP: &str = "spa_vdev_add";
-        if class == VdevClass::Log && matches!(layout, Layout::Raidz { .. }) {
-            return Err(Error::invalid(OP, "a log vdev cannot be RAID-Z"));
+        // zpool refuses these too: the ZIL allocates single log blocks.
+        if class == VdevClass::Log && matches!(layout, Layout::Raidz { .. } | Layout::Draid { .. })
+        {
+            return Err(Error::invalid(
+                OP,
+                "a log vdev can only be a disk or a mirror",
+            ));
         }
         let root = vdev_root(OP, vdevs, layout)?;
         let bias = match class {

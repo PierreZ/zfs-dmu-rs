@@ -2381,7 +2381,7 @@ fn attach_offline_replace_detach_add() {
     let pool = Pool::create("vdevs-test", std::slice::from_ref(&a)).unwrap();
     pool.create_objset("os").unwrap();
     let os = pool.open_objset("os").unwrap();
-    let data = noise(3 << 20, 11);
+    let data = noise(8 << 20, 11);
     let obj = new_object_with(&os, &data, 131072);
     os.sync();
 
@@ -2406,6 +2406,7 @@ fn attach_offline_replace_detach_add() {
     let st = pool.wait_scan();
     assert_eq!(st.function, "resilver");
     assert_eq!(st.state, "finished");
+    assert!(st.examined >= 8 << 20, "a full resilver: {st:?}");
     let tree = pool.vdev_tree().unwrap();
     assert_eq!(tree.children[0].kind, "mirror");
     assert_eq!(tree.leaves().len(), 2);
@@ -2421,7 +2422,9 @@ fn attach_offline_replace_detach_add() {
     assert_eq!(pool.online(&b).unwrap(), "ONLINE");
     let st = pool.wait_scan();
     assert_eq!(st.function, "resilver");
-    assert!(st.examined < (3 << 20), "only the new txgs: {st:?}");
+    // A full resilver would examine the 9 MiB of data and more; the missed
+    // txgs hold the 1 MiB object plus the metadata rewritten with it.
+    assert!(st.examined < (5 << 20), "only the new txgs: {st:?}");
 
     // Replace a by c: c is resilvered, then a is detached automatically.
     let c = vdev("c", VDEV_SIZE);

@@ -12,10 +12,12 @@ allocate objects, write them in transactions, build ZAPs, take snapshots and
 export the pool. No kernel module and no root are needed, and the pools are
 ordinary ZFS pools that `zdb` (and `zpool import -d`) can read.
 
-**New to the DMU? Read [docs/dmu.md](docs/dmu.md)**: the stack, block pointers
-and self-healing, dnodes, object sets and properties, dbufs, transactions and
-txgs, copy-on-write, snapshots, clones and send streams, the ZAP, libzpool,
-and how each maps to this API.
+**New to the DMU? Read [docs/dmu.md](docs/dmu.md)**. It covers the stack; vdevs
+(mirrors, RAID-Z, dRAID, allocation classes, checkpoints); block pointers and
+self-healing; dnodes and per-object layout; object sets, properties and
+encryption; dbufs; transactions, txgs and the intent log; copy-on-write,
+snapshots, clones, block cloning and send streams; the ZAP; system
+attributes; libzpool; and how each maps to this API.
 
 This is an experimentation playground, not a published crate.
 

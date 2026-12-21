@@ -1192,7 +1192,7 @@ Limits:
 | `spa_vdev_attach` / `spa_vdev_detach` / `spa_vdev_add` | `Pool::attach`, `Pool::replace`, `Pool::detach`, `Pool::add_vdevs` | Leaves addressed by path; resilver via `wait_scan` |
 | `vdev_offline` / `vdev_online` | `Pool::offline`, `Pool::online` | DTLs make the resilver incremental |
 | `spa_vdev_attach` on a raidz vdev, `spa_raidz_expand_get_stats` | `Pool::expand_raidz`, `Pool::raidz_expansion`, `Pool::wait_raidz_expansion` | Stats read from the `spa_get_stats` config |
-| `spa_vdev_add` with `alloc_bias` / `is_log` | `Pool::add_class_vdevs(vdevs, layout, VdevClass)` | special, dedup or log; a log cannot be RAID-Z |
+| `spa_vdev_add` with `alloc_bias` / `is_log` | `Pool::add_class_vdevs(vdevs, layout, VdevClass)` | special, dedup or log; a log is a disk or a mirror |
 | `metaslab_class_get_alloc(spa_{normal,special,dedup,log}_class)` | `Pool::class_allocated` | |
 | `spa_vdev_attach(replacing, rebuild)` with a `dspare` leaf, `vdev_rebuild_stat_t` | `Pool::replace_with_distributed_spare`, `Pool::rebuild_status`, `Pool::wait_rebuild` | Sequential rebuild, then an automatic scrub |
 | `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |
