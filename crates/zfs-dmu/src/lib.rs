@@ -20,7 +20,8 @@
 //!   [`Pool::rollback`] and renames; native encryption
 //!   ([`Pool::create_encrypted_objset`], [`Pool::load_key`]); dataset properties ([`Pool::set_property`]); send
 //!   streams ([`Pool::send`], [`Pool::receive`]); vdev health and scrubs
-//!   ([`Pool::vdev_tree`], [`Pool::scrub`]).
+//!   ([`Pool::vdev_tree`], [`Pool::scrub`]); attaching, replacing and adding
+//!   disks ([`Pool::attach`], [`Pool::replace`], [`Pool::add_vdevs`]).
 //! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
 //!   [`Objset::object_info`], object and ZAP iteration, block tree traversal
 //!   ([`Objset::traverse`]), change detection, the intent log
@@ -86,6 +87,7 @@ mod sa;
 mod send;
 mod tx;
 mod types;
+mod vdevs;
 pub mod zap;
 mod zil;
 

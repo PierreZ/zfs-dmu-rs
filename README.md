@@ -55,6 +55,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`attributes`](crates/zfs-dmu/examples/attributes.rs) | System attributes, the ZPL's inode format: registry, layouts, spill blocks |
 | [`dnodes`](crates/zfs-dmu/examples/dnodes.rs) | Large dnodes: per-object metadata in the bonus buffer instead of a data block, and what it buys |
 | [`selfheal`](crates/zfs-dmu/examples/selfheal.rs) | Corrupt vdev files behind ZFS's back: mirror reads self-heal, a scrub repairs the rest, `copies=1` versus `copies=2` |
+| [`resilver`](crates/zfs-dmu/examples/resilver.rs) | Attach, offline/online, replace, detach and add disks on a live pool; incremental resilvers from dirty time logs |
 | [`replicate`](crates/zfs-dmu/examples/replicate.rs) | `zfs send \| zfs receive` between two pools: full and incremental streams, decoded record by record |
 | [`dbufs`](crates/zfs-dmu/examples/dbufs.rs) | Borrowing and modifying dbufs in place (`dmu_buf_hold`, `dmu_buf_will_dirty`), and what "dirty" means |
 | [`zil`](crates/zfs-dmu/examples/zil.rs) | The intent log: `fsync`-style durability in a fraction of a txg sync, then a crash and its replay |
