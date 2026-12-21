@@ -1255,3 +1255,56 @@ fn borrowed_blocks_never_tear() {
         }
     });
 }
+
+#[test]
+fn zaps_cannot_be_corrupted_through_raw_data_calls() {
+    use zfs_dmu::{OBJECT_END, ROOT_ZAP};
+    let (_dir, pool) = fresh_pool("zapguard");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+
+    // Raw write / partial free holds on a ZAP are refused.
+    let mut tx = os.tx();
+    tx.hold_write(ROOT_ZAP, 0, 512);
+    assert_eq!(tx.assign().unwrap_err().errno(), 22);
+    let mut tx = os.tx();
+    tx.hold_free(ROOT_ZAP, 0, 512);
+    assert_eq!(tx.assign().unwrap_err().errno(), 22);
+    // A ZAP type is not a plain object.
+    let mut tx = os.tx();
+    tx.hold_new_object().hold_new_object_write(0, 512);
+    let mut tx = tx.assign().unwrap();
+    let e = tx
+        .create_object_with(ObjectType::ZAP_DATA, 4096, 0)
+        .unwrap_err();
+    assert_eq!(e.errno(), 22);
+    // A ZAP created in this tx cannot be written raw either, even though
+    // the "new object" write hold covers it.
+    let z = tx.create_zap(ObjectType::ZAP_DATA).unwrap();
+    assert_eq!(tx.write(z, 0, &[0; 512]).unwrap_err().errno(), 22);
+    tx.commit_sync();
+
+    // Snapshot names are not dataset names.
+    pool.snapshot("os", "s").unwrap();
+    for name in ["os@s", "new@x", "os#b"] {
+        assert_eq!(
+            pool.set_property(name, "compression", "lz4")
+                .unwrap_err()
+                .errno(),
+            22
+        );
+        assert_eq!(pool.create_objset(name).unwrap_err().errno(), 22);
+    }
+
+    // A whole-object free hold is fine; free_range on it is not, but
+    // free_object is.
+    let mut tx = os.tx();
+    tx.hold_free(z, 0, OBJECT_END);
+    let mut tx = tx.assign().unwrap();
+    assert_eq!(tx.free_range(z, 0, OBJECT_END).unwrap_err().errno(), 22);
+    tx.free_object(z).unwrap();
+    tx.commit_sync();
+    assert!(!os.exists(z).unwrap());
+    // The root ZAP is intact.
+    assert!(!os.zap_contains(ROOT_ZAP, "x").unwrap());
+}

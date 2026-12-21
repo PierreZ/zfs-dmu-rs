@@ -299,6 +299,14 @@ impl Pool {
     }
 
     pub(crate) fn filesystem_name(&self, op: &'static str, name: &str) -> Result<CString> {
+        // dataset_namecheck also accepts "ds@snap"; a filesystem name
+        // has neither a snapshot nor a bookmark part.
+        if name.contains(['@', '#']) {
+            return Err(Error::invalid(
+                op,
+                format!("{name:?} is a snapshot or bookmark, not a dataset"),
+            ));
+        }
         let full = self.dataset_name(op, name)?;
         namecheck(
             op,

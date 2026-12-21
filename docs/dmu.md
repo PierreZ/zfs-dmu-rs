@@ -814,6 +814,13 @@ bindings).
   a ZAP is a `VERIFY` failure in libzpool, and so is a write to an object
   freed earlier in the same transaction. The Rust API checks both: holds
   look the object up first, and `Tx` remembers what it freed.
+- **A ZAP is only a ZAP through the ZAP code.** `dmu_write` or
+  `dmu_free_range` on a ZAP object does not crash anything. It silently
+  corrupts the ZAP, and every later `zap_*` call on it fails with `EIO`. An
+  object allocated with a ZAP type by `dmu_object_alloc` (rather than
+  `zap_create`) is just as broken. The Rust API refuses raw writes, partial
+  frees and borrowed blocks on ZAP objects, and plain allocations with a ZAP
+  type.
 - **libzpool asserts are live.** The nixpkgs build has `ZFS_DEBUG`, so every
   `ASSERT` runs, and some internal struct layouts differ from a non-debug
   build. Never read fields of `dsl_dataset_t`, `dsl_pool_t` and friends:
