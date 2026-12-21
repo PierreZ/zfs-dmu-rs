@@ -1,4 +1,5 @@
 use std::fmt;
+use std::ops::Range;
 
 use crate::ChunkId;
 
@@ -19,6 +20,11 @@ pub enum Error {
     ChunkFull(ChunkId),
     /// No valid record starts at this offset of the chunk.
     NoRecord(ChunkId, u64),
+    /// These bytes of the chunk are lost: a block could not be read back
+    /// (and the pool has no other copy), or a record does not match its CRC.
+    /// The range starts and ends at record boundaries. See
+    /// [`ChunkStore::repair`](crate::ChunkStore::repair).
+    Damaged(ChunkId, Range<u64>),
     /// An argument is out of range.
     Invalid(&'static str),
     /// The objset is not a chunk store, or its metadata makes no sense.
@@ -33,6 +39,9 @@ impl fmt::Display for Error {
             Error::Sealed(c) => write!(f, "chunk {c} is sealed"),
             Error::ChunkFull(c) => write!(f, "chunk {c} is full"),
             Error::NoRecord(c, off) => write!(f, "no valid record at offset {off} of chunk {c}"),
+            Error::Damaged(c, r) => {
+                write!(f, "bytes {} to {} of chunk {c} are damaged", r.start, r.end)
+            }
             Error::Invalid(what) => write!(f, "invalid argument: {what}"),
             Error::Format(what) => write!(f, "not a valid chunk store: {what}"),
         }
@@ -46,6 +55,20 @@ impl std::error::Error for Error {
             _ => None,
         }
     }
+}
+
+/// Is this error a block that cannot be read back, as opposed to a misuse or
+/// a full pool?
+pub(crate) fn is_damage(e: &zfs_dmu::Error) -> bool {
+    const EIO: i32 = 5;
+    is_rot(e) || e.errno() == EIO
+}
+
+/// Is this error a checksum mismatch: the block was read, and is wrong? An
+/// I/O error may go away, this will not.
+pub(crate) fn is_rot(e: &zfs_dmu::Error) -> bool {
+    const ECKSUM: i32 = 52; // EBADE
+    e.errno() == ECKSUM
 }
 
 impl From<zfs_dmu::Error> for Error {

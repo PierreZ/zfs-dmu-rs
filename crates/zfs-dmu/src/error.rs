@@ -144,6 +144,8 @@ pub(crate) mod libc_errno {
     pub const EEXIST: i32 = 17;
     pub const EAGAIN: i32 = 11;
     pub const EACCES: i32 = 13;
+    /// ZFS's `ECKSUM`.
+    pub const EBADE: i32 = 52;
     pub const EBUSY: i32 = 16;
     pub const EINVAL: i32 = 22;
     pub const EOVERFLOW: i32 = 75;

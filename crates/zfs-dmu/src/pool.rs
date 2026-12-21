@@ -245,6 +245,17 @@ impl Pool {
         self.with_spa(|spa| unsafe { sys::ddt_get_pool_dedup_ratio(spa) })
     }
 
+    /// Stop writing transaction groups to the disk, for good
+    /// (`spa_freeze`). They still go through their states, and look synced,
+    /// but only the intent log is written.
+    ///
+    /// This is for crash tests, like those of `ztest`: whatever happens
+    /// after this is only on disk if [`Objset::commit_log`] put it in the
+    /// log. The process must then die without exporting the pool.
+    pub fn freeze(&self) {
+        self.with_spa(|spa| unsafe { sys::spa_freeze(spa) })
+    }
+
     /// Wait until everything committed so far is on disk.
     pub fn sync(&self) {
         self.with_spa(|spa| unsafe { sys::txg_wait_synced(sys::spa_get_dsl(spa), 0) })

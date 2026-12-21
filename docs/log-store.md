@@ -66,7 +66,8 @@ chunk is written again by each transaction group that appends to it.
   Concurrent callers share them.
 - **Create**, **seal**: wait for a transaction group, a few milliseconds.
   Both are rare, and creations can be done ahead.
-- **Delete**: moves the chunk to the trash ZAP in one transaction, frees the
+- **Delete**: writes the log if the chunk has unsynced appends (section 5),
+  moves the chunk to the trash ZAP in one transaction, frees the
   data in as many as it takes, then frees the object and its trash entry
   together. `open` finishes a deletion that was interrupted.
 
@@ -74,10 +75,9 @@ Two rules keep recovery correct:
 
 1. **A chunk is on disk before its first append.** The intent log replays
    writes, not object creations.
-2. **Every append is logged**, even if nobody ever calls `sync`. The log
-   replays in order, so what it adds to a chunk is always a prefix of what
-   was appended. If some appends skipped the log, the replay would leave
-   gaps.
+2. **Every append is logged**, even if nobody ever calls `sync`. If some
+   appends skipped the log, the replay would leave gaps before records that
+   were synced.
 
 ## 5. Recovery
 
@@ -93,9 +93,23 @@ it says:
 ```
 
 `open` walks the records from the checkpointed length while they are valid,
-erases an append that was cut short, and saves the new length. The work is
-proportional to what was written since the last transaction group, not to the
-size of the chunk. Sealed chunks need no scan.
+erases whatever comes next, and saves the new length. The work is proportional
+to what was written since the last transaction group, not to the size of the
+chunk. Sealed chunks need no scan.
+
+What comes next is usually nothing. `open` still expects a **valid record
+after a gap**, because nothing in `zil_commit` promises that two unsynced
+appends of different transaction groups are logged in order. No promise is
+broken then, since a `sync` that covers the second append covers the first one
+too. But the orphan must go: left on the disk, it would show up again behind a
+later append that ends where it starts.
+
+Deleting a chunk needs care for the same reason. The log copies large appends
+(over 7.6 KB) from the object *when the log is written*, not when they are
+appended. If the deletion has freed the data by then, the log gets zeroes, and
+a crash that undoes the deletion brings back a chunk with a hole in its
+unsynced end. So `delete` writes the log first if the chunk has unsynced
+appends.
 
 What the caller can rely on after a crash:
 
@@ -110,7 +124,41 @@ every promise it made (`every_synced_record_survives_kill`). Removing the
 `zil_commit` from `sync` makes the test fail. **It does not cover power
 loss**: after a kill, the page cache under the file vdev is still there.
 
-## 6. Numbers
+A second test does not depend on luck: `Pool::freeze` (`spa_freeze`) stops
+transaction groups from reaching the disk, so what comes back after the crash
+can only come from the intent log.
+
+## 6. Rotted blocks
+
+With a mirror, RAID-Z or `copies=2`, ZFS repairs a bad block when it reads
+it, and the store never knows. Without a good copy the read fails, and the
+rule is that **damage costs the records it touches, and nothing else**:
+
+- `records` returns `Error::Damaged` with the range that is lost, then goes on
+  with the first valid record after it. It can find it because a record's CRC
+  covers its offset: scanning for a header finds true records only, not
+  copies of records inside a payload. `verify` lists the ranges of a chunk.
+- `open` does not fail because of a bad chunk. If the damage is where the
+  chunk ends, the real end is unknown: the chunk is *frozen*. It can be read
+  around the damage, but takes no appends.
+- The intent log replay skips a write that continues an unreadable block.
+  Before, that error ended the replay, and every *other* chunk lost its
+  records from the last few seconds.
+- `repair` writes back a damaged range from the bytes of a good copy
+  (`read_raw` on a replica). It checks that they are valid records for this
+  chunk and offset, and only writes where there is damage. The unreadable
+  block is replaced whole, so the DMU never has to read it. A frozen chunk
+  whose end is repaired accepts appends again.
+
+For two stores to hold interchangeable bytes, a chunk needs the same id in
+both: `create_chunks_from` lets the caller choose it.
+
+What is left: a rotted *intent log* block looks like the end of the log, so
+the records after it are lost if the machine also crashes before the next
+transaction group. Snapshots keep pointing to the damaged blocks after a
+repair.
+
+## 7. Numbers
 
 From `nix run .#logstore`, on a file-backed pool in a small cloud VM. Take the
 ratios, not the values: two runs differ by about a third.
@@ -127,7 +175,7 @@ ratios, not the values: two runs differ by about a third.
 | 4 | 4 045 |
 | 16 | 8 008 |
 
-## 7. Limits, and where to go next
+## 8. Limits, and where to go next
 
 - `zfs-dmu` copies the data of an append under a lock of the whole objset
   (`Objset::buf_lock`), so appends to different chunks only overlap outside

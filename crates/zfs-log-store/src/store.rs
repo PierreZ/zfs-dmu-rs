@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use zfs_dmu::{ObjectType, Objset, Pool, OBJECT_END, ROOT_ZAP};
 
-use crate::frame::{encode, Scanner, HEADER_LEN};
-use crate::{ChunkId, Error, Result};
+use crate::error::{is_damage, is_rot};
+use crate::frame::{count_records, encode, Scanner, Step};
+use crate::{ChunkId, Error, Result, HEADER_LEN};
 
 /// Largest append, records and headers included (16 MiB).
 pub const MAX_APPEND: usize = 16 << 20;
@@ -22,6 +24,12 @@ const KEY_CAPACITY: &str = "chunk-capacity";
 const KEY_BLOCK_SIZE: &str = "block-size";
 
 const FORMAT: u64 = 1;
+
+/// Most bytes [`ChunkStore::repair`] writes in one transaction.
+const REPAIR_BATCH: u64 = 8 << 20;
+
+/// `Chunk::frozen_at` of a healthy chunk.
+const NOT_FROZEN: u64 = u64::MAX;
 
 /// Parameters of a store, fixed when it is created.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +66,12 @@ pub struct ChunkInfo {
     pub records: u64,
     /// Is the chunk sealed?
     pub sealed: bool,
+    /// Is the chunk frozen, because opening the store found an unreadable
+    /// block where the end of the chunk should be? What can still be read
+    /// is served, but the chunk refuses appends until it is
+    /// [repaired](ChunkStore::repair). Damage elsewhere in a chunk does not
+    /// freeze it, and only shows when it is read.
+    pub frozen: bool,
     /// The DMU object that holds the chunk, for `zdb` and friends.
     pub object: u64,
 }
@@ -67,15 +81,22 @@ pub struct ChunkInfo {
 pub struct Recovery {
     /// Intent log records replayed by the DMU.
     pub replayed_log_records: u64,
+    /// Intent log records that the DMU could not replay, because they
+    /// continue a block that is unreadable. Their chunks are frozen.
+    pub skipped_log_records: u64,
     /// Chunks that had records past their checkpointed length.
     pub recovered_chunks: u64,
     /// Records found past the checkpointed lengths.
     pub recovered_records: u64,
     /// Bytes of those records, headers included.
     pub recovered_bytes: u64,
-    /// Chunks where an incomplete append was found after the last valid
-    /// record, and erased.
+    /// Chunks where something was found after the last valid record, and
+    /// erased: an append cut short, or appends that follow a missing one.
+    /// None of them was synced.
     pub torn_chunks: u64,
+    /// Chunks that could not be recovered because a block is unreadable, see
+    /// [`ChunkInfo::frozen`].
+    pub frozen_chunks: u64,
     /// Deletions that were interrupted, and are now complete.
     pub finished_deletes: u64,
 }
@@ -127,6 +148,8 @@ struct Chunk {
     records: AtomicU64,
     sealed: AtomicBool,
     durable: AtomicU64,
+    /// Where the unreadable end of a frozen chunk starts.
+    frozen_at: AtomicU64,
     /// Held shared by every operation on the object, exclusively by its
     /// deletion, which sets it to true.
     deleted: RwLock<bool>,
@@ -142,6 +165,7 @@ impl Chunk {
             records: AtomicU64::new(m.records),
             sealed: AtomicBool::new(m.sealed),
             durable: AtomicU64::new(m.len),
+            frozen_at: AtomicU64::new(NOT_FROZEN),
             deleted: RwLock::new(false),
         })
     }
@@ -152,6 +176,21 @@ impl Chunk {
             len: self.len.load(Ordering::Acquire),
             records: self.records.load(Ordering::Acquire),
             sealed: self.sealed.load(Ordering::Acquire),
+        }
+    }
+
+    fn frozen(&self) -> bool {
+        self.frozen_at.load(Ordering::Acquire) != NOT_FROZEN
+    }
+
+    /// An error if the chunk is frozen: its end is not known for sure.
+    fn check_not_frozen(&self) -> Result<()> {
+        match self.frozen_at.load(Ordering::Acquire) {
+            NOT_FROZEN => Ok(()),
+            at => Err(Error::Damaged(
+                self.id,
+                at..self.len.load(Ordering::Acquire),
+            )),
         }
     }
 
@@ -265,6 +304,7 @@ impl<'pool> ChunkStore<'pool> {
             next_id,
             recovery: Recovery {
                 replayed_log_records: os.replayed_records(),
+                skipped_log_records: os.skipped_records(),
                 ..Recovery::default()
             },
             os,
@@ -274,9 +314,8 @@ impl<'pool> ChunkStore<'pool> {
     }
 
     fn recover(&mut self) -> Result<()> {
-        let writable = !self.os.is_readonly();
         let mut done = std::mem::take(&mut self.recovery);
-        if writable {
+        if !self.os.is_readonly() {
             for (id, object) in self.directory(self.trash_zap)? {
                 self.reclaim(id, object)?;
                 done.finished_deletes += 1;
@@ -285,13 +324,9 @@ impl<'pool> ChunkStore<'pool> {
         let mut chunks = ChunkMap::new();
         let mut repaired = false;
         for (id, object) in self.directory(self.chunks_zap)? {
-            let mut meta = Meta::decode(&self.os.read_bonus(object)?)
-                .filter(|m| m.id == id && m.len <= self.options.chunk_capacity)
-                .ok_or_else(|| Error::Format(format!("bad metadata for chunk {id}")))?;
-            if writable && !meta.sealed {
-                repaired |= self.recover_chunk(object, &mut meta, &mut done)?;
-            }
-            chunks.insert(id, Chunk::new(object, meta));
+            let (chunk, changed) = self.recover_chunk(id, object, &mut done)?;
+            repaired |= changed;
+            chunks.insert(id, chunk);
         }
         if repaired {
             self.os.sync();
@@ -301,28 +336,110 @@ impl<'pool> ChunkStore<'pool> {
         Ok(())
     }
 
+    /// Load a chunk, and find its end. Also says if something was written.
+    ///
     /// The bonus buffer is as of the last synced txg, but the intent log
     /// replay may have added appends after that: only their data is logged.
     /// Find them by walking the records from the checkpointed length.
-    fn recover_chunk(&self, object: u64, meta: &mut Meta, done: &mut Recovery) -> Result<bool> {
-        let mut scan = Scanner::new(object, meta.id, meta.len, self.options.chunk_capacity);
-        let mut records = 0;
-        while scan.next(&self.os)?.is_some() {
-            records += 1;
+    ///
+    /// A chunk that cannot be read is no reason to refuse the others: it is
+    /// frozen, and left as it is on disk.
+    fn recover_chunk(
+        &self,
+        id: ChunkId,
+        object: u64,
+        done: &mut Recovery,
+    ) -> Result<(Arc<Chunk>, bool)> {
+        let frozen = |meta: Meta, at: u64, done: &mut Recovery| {
+            done.frozen_chunks += 1;
+            let chunk = Chunk::new(object, meta);
+            chunk.frozen_at.store(at, Ordering::Release);
+            Ok((chunk, false))
+        };
+        let bonus = match self.os.read_bonus(object) {
+            Err(e) if is_damage(&e) => Vec::new(),
+            r => r?,
+        };
+        let Some(mut meta) =
+            Meta::decode(&bonus).filter(|m| m.id == id && m.len <= self.options.chunk_capacity)
+        else {
+            let nothing = Meta {
+                id,
+                len: 0,
+                records: 0,
+                sealed: false,
+            };
+            return frozen(nothing, 0, done);
+        };
+        if self.os.is_readonly() || meta.sealed {
+            return Ok((Chunk::new(object, meta), false));
         }
+
+        let capacity = self.options.chunk_capacity;
+        let checkpoint = meta.len;
+        // Past this offset, nothing was ever written.
+        let written = self.os.object_info(object)?.max_offset.min(capacity);
+        let mut scan = Scanner::new(object, id, checkpoint, written);
+        let mut records = 0;
+        let last = loop {
+            match scan.step(&self.os)? {
+                Step::Record(..) => records += 1,
+                other => break other,
+            }
+        };
         let tail = scan.pos();
-        // Whatever follows the last valid record is an append that was cut
-        // short. Appends are replayed in order from their first byte, so
-        // there is nothing further if there is nothing here.
-        let mut next = [0u8; HEADER_LEN];
-        self.os.read(object, tail, &mut next)?;
-        let torn = next != [0; HEADER_LEN];
+        let mut unreadable = matches!(last, Step::Unreadable);
+        // Whatever follows the last valid record was appended, but never
+        // synced: an append that was cut short, or one that is whole while
+        // the append before it is missing. Nothing in `zil_commit` promises
+        // that appends of two transaction groups are logged in order, until
+        // a sync covers both. Rot is not in this case, since ZFS checksums
+        // every block: it makes a block unreadable.
+        let mut torn = false;
+        if let Step::Garbage = last {
+            match self.anything_in(object, tail..written) {
+                Err(e) if is_damage(&e) => unreadable = true,
+                r => torn = r?,
+            }
+        }
+        // The exception is a gap that the replay left by skipping a write
+        // next to an unreadable block. What is after it may be synced.
+        let gap =
+            torn && done.skipped_log_records > 0 && scan.resync(&self.os, self.block_size())?;
+        if unreadable || gap {
+            let mut end = tail;
+            let mut more = !unreadable || scan.resync(&self.os, self.block_size())?;
+            while more {
+                while let Step::Record(..) = scan.step(&self.os)? {
+                    records += 1;
+                }
+                end = scan.pos();
+                more = scan.resync(&self.os, self.block_size())?;
+            }
+            // An unreadable block was written, so it is part of the chunk.
+            meta.len = end.max(scan.unreadable_end()).max(tail + 1).min(capacity);
+            meta.records += records;
+            // The damage may start before the checkpoint: find the record
+            // boundary, which is what `repair` wants.
+            let mut at = tail;
+            let mut scan = Scanner::new(object, id, 0, meta.len);
+            while scan.pos() < meta.len {
+                match scan.next(&self.os, self.block_size()) {
+                    Err(Error::Damaged(_, r)) if r.contains(&tail) => at = r.start,
+                    Ok(_) | Err(Error::Damaged(..)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let (chunk, _) = frozen(meta, at, done)?;
+            chunk.durable.store(checkpoint, Ordering::Release);
+            return Ok((chunk, false));
+        }
         if records == 0 && !torn {
-            return Ok(false);
+            return Ok((Chunk::new(object, meta), false));
         }
         done.recovered_chunks += (records > 0) as u64;
         done.recovered_records += records;
-        done.recovered_bytes += tail - meta.len;
+        done.recovered_bytes += tail - checkpoint;
         done.torn_chunks += torn as u64;
         meta.len = tail;
         meta.records += records;
@@ -337,7 +454,26 @@ impl<'pool> ChunkStore<'pool> {
         }
         tx.write_bonus(object, &meta.encode())?;
         tx.commit();
-        Ok(true)
+        Ok((Chunk::new(object, meta), true))
+    }
+
+    /// Is there anything but zeroes in a range of an object?
+    fn anything_in(&self, object: u64, range: Range<u64>) -> Result<bool, zfs_dmu::Error> {
+        let mut buf = vec![0; (range.end - range.start).min(1 << 20) as usize];
+        let mut at = range.start;
+        while at < range.end {
+            let n = (range.end - at).min(buf.len() as u64) as usize;
+            self.os.read(object, at, &mut buf[..n])?;
+            if buf[..n].iter().any(|&b| b != 0) {
+                return Ok(true);
+            }
+            at += n as u64;
+        }
+        Ok(false)
+    }
+
+    fn block_size(&self) -> u64 {
+        self.options.block_size.into()
     }
 
     fn directory(&self, zap: u64) -> Result<Vec<(ChunkId, u64)>> {
@@ -390,11 +526,31 @@ impl<'pool> ChunkStore<'pool> {
     /// The chunks must exist on disk before the first append: the intent log
     /// replays writes, not object creations.
     pub fn create_chunks(&self, n: usize) -> Result<Vec<ChunkId>> {
+        self.create_at(None, n)
+    }
+
+    /// Like [`ChunkStore::create_chunks`], with consecutive ids starting at
+    /// `first`. For replicas: chunks with the same id and the same appends
+    /// are identical byte for byte. Ids are never reused, so `first` must be
+    /// greater than the id of any chunk ever created in this store.
+    pub fn create_chunks_from(&self, first: ChunkId, n: usize) -> Result<Vec<ChunkId>> {
+        self.create_at(Some(first), n)
+    }
+
+    /// The id that the next chunk gets by default.
+    pub fn next_chunk(&self) -> ChunkId {
+        ChunkId(*lock(&self.next_id))
+    }
+
+    fn create_at(&self, first: Option<ChunkId>, n: usize) -> Result<Vec<ChunkId>> {
         if !(1..=MAX_CREATE).contains(&n) {
             return Err(Error::Invalid("number of chunks to create"));
         }
         let mut next_id = lock(&self.next_id);
-        let first = *next_id;
+        let first = first.map_or(*next_id, |c| c.0);
+        if first < *next_id || first > u64::MAX - n as u64 {
+            return Err(Error::Invalid("chunk ids are never reused"));
+        }
         let mut tx = self.os.tx();
         tx.hold_zap(self.chunks_zap, true, None)
             .hold_zap(ROOT_ZAP, true, Some(KEY_NEXT_ID));
@@ -403,7 +559,7 @@ impl<'pool> ChunkStore<'pool> {
         }
         let mut tx = tx.assign()?;
         // From here the ids are used, whatever happens.
-        *next_id += n as u64;
+        *next_id = first + n as u64;
         tx.zap_update_u64(ROOT_ZAP, KEY_NEXT_ID, *next_id)?;
         let data_type = if self.os.is_encrypted() {
             ObjectType::UINT8_ENC_DATA
@@ -455,6 +611,7 @@ impl<'pool> ChunkStore<'pool> {
         if meta.sealed {
             return Err(Error::Sealed(id));
         }
+        chunk.check_not_frozen()?;
         let start = meta.len;
         if start + size as u64 > self.options.chunk_capacity {
             return Err(Error::ChunkFull(id));
@@ -504,6 +661,7 @@ impl<'pool> ChunkStore<'pool> {
         let _writer = lock(&chunk.writer);
         let mut meta = chunk.meta();
         if !meta.sealed {
+            chunk.check_not_frozen()?;
             meta.sealed = true;
             let mut tx = self.os.tx();
             tx.hold_bonus(chunk.object);
@@ -524,15 +682,146 @@ impl<'pool> ChunkStore<'pool> {
         if offset >= len {
             return Err(Error::NoRecord(id, offset));
         }
-        match Scanner::new(chunk.object, id, offset, len).next(&self.os)? {
-            Some((_, payload)) => Ok(payload),
-            None => Err(Error::NoRecord(id, offset)),
+        let mut scan = Scanner::new(chunk.object, id, offset, len);
+        match scan.step(&self.os)? {
+            Step::Record(_, payload) => Ok(payload),
+            Step::Garbage => Err(Error::NoRecord(id, offset)),
+            Step::Unreadable => {
+                scan.resync(&self.os, self.block_size())?;
+                Err(Error::Damaged(id, offset..scan.pos()))
+            }
         }
+    }
+
+    /// Read bytes of a chunk as they are stored, headers included and
+    /// nothing checked. On a healthy replica, this is what
+    /// [`ChunkStore::repair`] needs.
+    pub fn read_raw(&self, id: ChunkId, range: Range<u64>) -> Result<Vec<u8>> {
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        if range.start > range.end || range.end > chunk.len.load(Ordering::Acquire) {
+            return Err(Error::Invalid("range past the end of the chunk"));
+        }
+        let len = (range.end - range.start) as usize;
+        Ok(self.os.read_vec(chunk.object, range.start, len)?)
+    }
+
+    /// Read a whole chunk, and return the damaged ranges.
+    ///
+    /// Blocks that ZFS has in memory are not read from the disk again: to
+    /// check what is on the disks, and to repair what a mirror or RAID-Z can
+    /// repair, use [`Pool::scrub`].
+    pub fn verify(&self, id: ChunkId) -> Result<Vec<Range<u64>>> {
+        let mut damage = Vec::new();
+        for r in self.records(id, 0)? {
+            match r {
+                Ok(_) => {}
+                Err(Error::Damaged(_, range)) => damage.push(range),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(damage)
+    }
+
+    /// Write back damaged records, from a good copy of the chunk.
+    ///
+    /// `start` is the start of a range given by [`Error::Damaged`] or
+    /// [`ChunkStore::verify`], and `raw` the bytes of that whole range in
+    /// the good copy, from [`ChunkStore::read_raw`]. For the damaged end of
+    /// a [frozen](ChunkInfo::frozen) chunk, whose real length is unknown,
+    /// `raw` is everything the good copy has from `start`. If this was the
+    /// only damage there, the chunk accepts appends again.
+    ///
+    /// Nothing else overwrites data in a store, so this is strict: `raw`
+    /// must be valid records of this chunk at this offset, and only takes
+    /// the place of bytes that are not. Durable on return. Snapshots keep
+    /// the damaged blocks.
+    pub fn repair(&self, id: ChunkId, start: u64, raw: &[u8]) -> Result<()> {
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let _writer = lock(&chunk.writer);
+        let len = chunk.len.load(Ordering::Acquire);
+        let end = start.saturating_add(raw.len() as u64);
+        if start >= len || end > self.options.chunk_capacity {
+            return Err(Error::Invalid("range past the end of the chunk"));
+        }
+        if raw.is_empty() || count_records(id, start, raw).is_none() {
+            return Err(Error::Invalid("not the records of this chunk and offset"));
+        }
+        let mut scan = Scanner::new(chunk.object, id, start, len);
+        if let Step::Record(..) = scan.step(&self.os)? {
+            return Err(Error::Invalid("no damage at this offset"));
+        }
+        let more = scan.resync(&self.os, self.block_size())?;
+        if end != scan.pos() && (more || !chunk.frozen()) {
+            return Err(Error::Invalid("not the size of the damaged range"));
+        }
+
+        let bs = self.block_size();
+        let mut at = start - start % bs;
+        while at < end {
+            let batch_end = end.min(at + REPAIR_BATCH);
+            let mut blocks = Vec::new();
+            while at < batch_end {
+                let mut block = vec![0; bs as usize];
+                match self.os.read(chunk.object, at, &mut block) {
+                    Ok(()) => {}
+                    // A block is written back whole, or the DMU would have
+                    // to read it. It has no valid record, so all of it is in
+                    // the damaged range, or past the end of the chunk.
+                    Err(e) if is_rot(&e) => {
+                        if at < start {
+                            return Err(Error::Invalid("the damage starts before this offset"));
+                        }
+                        block.fill(0);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+                let (from, to) = (start.max(at), end.min(at + bs));
+                block[(from - at) as usize..(to - at) as usize]
+                    .copy_from_slice(&raw[(from - start) as usize..(to - start) as usize]);
+                blocks.push((at, block));
+                at += bs;
+            }
+            let mut tx = self.os.tx();
+            for (offset, block) in &blocks {
+                tx.hold_write(chunk.object, *offset, block.len() as u64);
+            }
+            let mut tx = tx.assign()?;
+            for (offset, block) in &blocks {
+                tx.write(chunk.object, *offset, block)?;
+            }
+            tx.commit();
+        }
+        if chunk.frozen() {
+            // Do what opening the store could not.
+            let mut done = Recovery {
+                skipped_log_records: self.recovery.skipped_log_records,
+                ..Recovery::default()
+            };
+            let (new, _) = self.recover_chunk(id, chunk.object, &mut done)?;
+            let meta = new.meta();
+            chunk.records.store(meta.records, Ordering::Release);
+            chunk.len.store(meta.len, Ordering::Release);
+            chunk
+                .frozen_at
+                .store(new.frozen_at.load(Ordering::Acquire), Ordering::Release);
+        }
+        self.os.sync();
+        if !chunk.frozen() {
+            let len = chunk.len.load(Ordering::Acquire);
+            chunk.durable.fetch_max(len, Ordering::AcqRel);
+        }
+        Ok(())
     }
 
     /// Iterate over the records of a chunk with their offsets, starting with
     /// the one at `from` (0 for the first). Records appended after this call
     /// are not returned.
+    ///
+    /// Damage is reported once, as an [`Error::Damaged`] item, and the
+    /// iterator then goes on with the first valid record after it: stop at
+    /// the first error, or skip it, as you prefer.
     pub fn records(&self, id: ChunkId, from: u64) -> Result<Records<'_, 'pool>> {
         let chunk = self.chunk(id)?;
         let len = chunk.len.load(Ordering::Acquire);
@@ -560,6 +849,7 @@ impl<'pool> ChunkStore<'pool> {
             durable_len: chunk.durable.load(Ordering::Acquire),
             records: m.records,
             sealed: m.sealed,
+            frozen: chunk.frozen(),
             object: chunk.object,
         })
     }
@@ -582,6 +872,12 @@ impl<'pool> ChunkStore<'pool> {
                 .unwrap_or_else(PoisonError::into_inner);
             if *deleted {
                 return Err(Error::NoChunk(id));
+            }
+            // The log copies the data of large appends from the object when
+            // it is written. Once that data is freed it copies zeroes, and a
+            // crash that brings the chunk back would bring them too.
+            if chunk.durable.load(Ordering::Acquire) < chunk.len.load(Ordering::Acquire) {
+                self.os.commit_log()?;
             }
             let name = key(id);
             let mut tx = self.os.tx();
@@ -645,12 +941,11 @@ impl Iterator for Records<'_, '_> {
         if self.failed || self.scan.pos() >= self.end {
             return None;
         }
-        let r = self.chunk.alive().and_then(|_alive| {
-            self.scan
-                .next(&self.store.os)?
-                .ok_or(Error::NoRecord(self.chunk.id, self.scan.pos()))
-        });
-        self.failed = r.is_err();
+        let r = self
+            .chunk
+            .alive()
+            .and_then(|_alive| self.scan.next(&self.store.os, self.store.block_size()));
+        self.failed = !matches!(r, Ok(_) | Err(Error::Damaged(..)));
         Some(r)
     }
 }

@@ -25,6 +25,7 @@ pub(crate) struct Zil {
     // libzpool only needs it to stay put while the log is open.
     sums: Box<[u64]>,
     pub(crate) replayed: u64,
+    pub(crate) skipped: u64,
 }
 
 impl Zil {
@@ -42,6 +43,7 @@ impl Zil {
             os,
             zilog,
             replayed: 0,
+            skipped: 0,
         };
         let mut vector: [sys::zil_replay_func_t; sys::TX_MAX_TYPE as usize] =
             [Some(replay_unsupported); sys::TX_MAX_TYPE as usize];
@@ -55,6 +57,7 @@ impl Zil {
             zilog,
             sums,
             replayed: state.replayed,
+            skipped: state.skipped,
         }
     }
 
@@ -106,6 +109,7 @@ struct ReplayState {
     os: *mut sys::objset_t,
     zilog: *mut sys::zilog_t,
     replayed: u64,
+    skipped: u64,
 }
 
 /// Fill in the data of a `WR_NEED_COPY` record when its log block is
@@ -164,6 +168,14 @@ unsafe extern "C" fn replay_write(
         if err == libc_errno::ENOENT {
             // The object was created in a txg that never synced: only
             // writes are logged, not creations, so it is gone.
+            return 0;
+        }
+        if err == libc_errno::EIO || err == libc_errno::EBADE {
+            // The write covers part of a block that cannot be read back
+            // (dmu_tx_hold_write reads it first). An error here would make
+            // zil_replay drop the rest of the log, and lose the writes to
+            // every other object: skip this one only.
+            st.skipped += 1;
             return 0;
         }
         return err;

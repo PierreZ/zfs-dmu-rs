@@ -310,6 +310,14 @@ impl<'pool> Objset<'pool> {
         self.zil.as_ref().map_or(0, |z| z.replayed)
     }
 
+    /// Number of intent log records that could not be replayed when this
+    /// objset was opened, because they change part of a block that cannot be
+    /// read back (`ECKSUM` or `EIO`). These writes are lost; the others were
+    /// replayed.
+    pub fn skipped_records(&self) -> u64 {
+        self.zil.as_ref().map_or(0, |z| z.skipped)
+    }
+
     /// Borrow the block of `object` that contains `offset`, without copying
     /// it: `f` gets the block's offset in the object and its bytes, straight
     /// from the dbuf (and so from the ARC). This is `dmu_buf_hold` +

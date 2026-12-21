@@ -3129,12 +3129,14 @@ fn allocation_classes() {
     pool.sync();
     let big = pool.class_allocated();
     assert!(big.normal - base.normal >= 8 << 20);
-    assert!(big.special - base.special < 1 << 20);
+    // Saturating: old metadata is freed in the background, so a class that
+    // gets nothing new can shrink.
+    assert!(big.special.saturating_sub(base.special) < 1 << 20);
     new_object_with(&os, &noise(4 << 20, 2), 4096);
     pool.sync();
     let small = pool.class_allocated();
     assert!(small.special - big.special >= 3 << 20);
-    assert!(small.normal - big.normal < 1 << 20);
+    assert!(small.normal.saturating_sub(big.normal) < 1 << 20);
 
     // Logged writes land on the log vdev. The first commit creates the
     // log chain, which waits for a txg (and so skips the log): warm up.
