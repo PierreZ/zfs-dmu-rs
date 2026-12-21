@@ -16,6 +16,9 @@
 #include <sys/spa_checkpoint.h>
 #include <sys/txg.h>
 #include <sys/dmu.h>
+#include <sys/dnode.h>
+#include <sys/brt.h>
+#include <sys/zfeature.h>
 #include <sys/zap.h>
 #include <sys/sa.h>
 #include <sys/dsl_destroy.h>

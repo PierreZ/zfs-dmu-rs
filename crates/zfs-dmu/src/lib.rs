@@ -30,7 +30,7 @@
 //!   [`Objset::sa_lookup`]).
 //! * [`TxBuilder`] then [`Tx`]: declare holds, assign, then create objects
 //!   and ZAPs, write ([`Tx::write`], [`Tx::write_logged`],
-//!   [`Tx::modify_block`]), free, update ZAPs, bonus buffers and system
+//!   [`Tx::modify_block`]), clone blocks ([`Tx::clone_range`]), free, update ZAPs, bonus buffers and system
 //!   attributes ([`Tx::sa_update`]), commit.
 //! * [`blocks`]: decoded block pointers. [`zap`]: ZAP entries.
 //!   [`tunables`]: write throttle and txg tunables.
@@ -76,6 +76,7 @@
 
 #![warn(missing_docs)]
 
+mod bclone;
 pub mod blocks;
 mod checkpoint;
 mod crypto;
@@ -95,6 +96,7 @@ mod vdevs;
 pub mod zap;
 mod zil;
 
+pub use bclone::CloneStats;
 pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
 pub use checkpoint::CheckpointStatus;
 pub use crypto::{Encryption, WRAPPING_KEY_LEN};

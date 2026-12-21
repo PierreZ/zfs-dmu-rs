@@ -709,6 +709,57 @@ The snapshot cannot be destroyed while a clone depends on it.
 takes over the snapshot (and those before it), and the old origin becomes
 the clone. This is how you "keep" a clone and drop the original.
 
+### Block cloning (BRT)
+
+*Example: [`reflink`](../crates/zfs-dmu/examples/reflink.rs), tests
+`block_cloning`, `block_cloning_against_model`.*
+
+A dataset clone shares a whole objset. **Block cloning** (the
+`block_cloning` feature, OpenZFS 2.2) shares a range of blocks between two
+objects: it is what `cp --reflink` and `copy_file_range` do on the ZPL. The
+destination's level-0 block pointers become copies of the source's, and the
+**block reference table** (BRT, `module/zfs/brt.c`) counts the extra
+references, per vdev, keyed by DVA offset. When a block is freed, ZFS first
+looks it up in the BRT (`brt_maybe_exists`, `brt_entry_decref`): if it is
+still referenced elsewhere, only the count goes down. Nothing is read and
+no data is written, so in the example cloning 64 MiB takes about a
+millisecond and allocates nothing; `zpool get bcloneused,bclonesaved`
+(`brt_get_used`, `brt_get_saved`, `Pool::clone_stats`) count the sharing.
+
+From the DMU, a clone is two calls (see `zfs_clone_range`):
+
+1. `dmu_read_l0_bps` copies the source's block pointers. It returns
+   `EAGAIN` for a block written or freed in a txg that has not synced yet:
+   its final block pointer does not exist yet.
+2. In a transaction declared with `dmu_tx_hold_clone_by_dnode`,
+   `dmu_brt_clone` overrides the destination's dbufs with those block
+   pointers (`dr_brtwrite`, like a write whose block is already on disk)
+   and queues BRT increments (`brt_pending_add`). They are applied at the
+   very start of the txg's sync (`brt_pending_apply`), before any free of
+   that txg, so a clone and a free of the source in the same txg are safe.
+
+In Rust, `TxBuilder::hold_clone` declares the destination range and
+`Tx::clone_range` does both steps. The source can be another objset of the
+pool or a snapshot (restoring part of a file from a snapshot without
+copying it), but not another pool. libzpool checks very little here, so the
+Rust side refuses what would trip an `ASSERT`:
+
+- the destination block size must equal the source's (`EXDEV`), and offsets
+  and length must be multiples of it (`EINVAL`; a misaligned hold already
+  asserts in `dmu_tx_count_clone`);
+- encrypted blocks only clone within their own objset (`EXDEV`): the ZPL
+  also allows other datasets that share the same key;
+- only data blocks: metadata and ZAPs are refused.
+
+One rule is about time rather than arguments. The BRT increments of a txg
+apply before that txg's frees but after the frees of every *earlier* txg.
+A transaction of an earlier txg that is still open and frees (or
+overwrites) a source block after the clone read its pointer would free a
+block the clone is about to reference. The ZPL prevents this with range
+locks held for the whole life of each transaction. `Tx::clone_range` checks
+instead that no other live transaction declared a write or free on the
+source object (`EBUSY`).
+
 ### Rollback and renames
 
 *Example: [`rollback`](../crates/zfs-dmu/examples/rollback.rs).*
@@ -1063,6 +1114,8 @@ Limits:
 | `dmu_offset_next` | `Objset::next_data`, `next_hole` | `SEEK_DATA` / `SEEK_HOLE`; no dirty data |
 | `traverse_dataset` | `Objset::traverse(since_txg, f)` → `BlockPointer`, `Visit` | Reports holes and level -3 dnode visits |
 | `dsl_dataset_clone` / `dsl_dataset_promote` | `Pool::clone_snapshot` / `Pool::promote` | |
+| `dmu_tx_hold_clone_by_dnode`, `dmu_read_l0_bps` + `dmu_brt_clone` | `TxBuilder::hold_clone`, `Tx::clone_range` | Same block size, aligned, source synced (`EAGAIN`) |
+| `brt_get_used` / `brt_get_saved` / `brt_get_ratio` | `Pool::clone_stats` | `zpool get bcloneused,bclonesaved,bcloneratio` |
 | `dsl_dataset_rollback` | `Pool::rollback` | Latest snapshot only; dataset must be closed |
 | `dsl_dir_rename` / `dsl_dataset_rename_snapshot` | `Pool::rename` / `Pool::rename_snapshot` | Refused while open |
 | `dmu_objset_create` with `dsl_crypto_params_t` | `Pool::create_encrypted_objset` | Raw 32-byte wrapping key |
