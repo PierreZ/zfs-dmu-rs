@@ -12,10 +12,12 @@ allocate objects, write them in transactions, build ZAPs, take snapshots and
 export the pool. No kernel module and no root are needed, and the pools are
 ordinary ZFS pools that `zdb` (and `zpool import -d`) can read.
 
-**New to the DMU? Read [docs/dmu.md](docs/dmu.md)**: the stack, block pointers
-and self-healing, dnodes, object sets and properties, dbufs, transactions and
-txgs, copy-on-write, snapshots, clones and send streams, the ZAP, libzpool,
-and how each maps to this API.
+**New to the DMU? Read [docs/dmu.md](docs/dmu.md)**. It covers the stack; vdevs
+(mirrors, RAID-Z, dRAID, allocation classes, checkpoints); block pointers and
+self-healing; dnodes and per-object layout; object sets, properties and
+encryption; dbufs; transactions, txgs and the intent log; copy-on-write,
+snapshots, clones, block cloning and send streams; the ZAP; system
+attributes; libzpool; and how each maps to this API.
 
 This is an experimentation playground, not a published crate.
 
@@ -64,6 +66,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`reflink`](crates/zfs-dmu/examples/reflink.rs) | Block cloning (`cp --reflink`) through the BRT: free copies, partial restores from a snapshot, the rules |
 | [`layout`](crates/zfs-dmu/examples/layout.rs) | Per-object block size, indirect block size, checksum and compression, and what each choice costs |
 | [`raidz`](crates/zfs-dmu/examples/raidz.rs) | RAID-Z: parity cost per block size, two lost disks, expansion with a fifth disk |
+| [`draid`](crates/zfs-dmu/examples/draid.rs) | dRAID: distributed spares and sequential rebuilds, compared with a RAID-Z resilver |
 | [`classes`](crates/zfs-dmu/examples/classes.rs) | Allocation classes: metadata and small blocks on a special vdev, synchronous writes on a log vdev, `sync=disabled` |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 

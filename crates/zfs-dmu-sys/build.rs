@@ -60,7 +60,7 @@ fn main() {
         .allowlist_type("pool_checkpoint_stat_t|checkpoint_state_t")
         .allowlist_var("CS_.*")
         .allowlist_function("spa_vdev_(add|attach|detach|split_mirror)|vdev_(online|offline)|spa_raidz_expand_get_stats")
-        .allowlist_type("pool_raidz_expand_stat_t")
+        .allowlist_type("pool_raidz_expand_stat_t|vdev_rebuild_stat_t|vdev_rebuild_state_t")
         .allowlist_var("ZFS_(ONLINE|OFFLINE)_.*")
         .allowlist_function("libpc_error_description")
         .allowlist_type("importargs_t|libpc_handle_t|pool_config_ops_t")

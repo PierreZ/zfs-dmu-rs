@@ -108,7 +108,7 @@ pub use health::{ScanStatus, VdevStatus, VDEV_LABEL_START_SIZE};
 pub use objset::{DatasetInfo, Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
 pub use props::SETTABLE_PROPERTIES;
-pub use raidz::RaidzExpansion;
+pub use raidz::{RaidzExpansion, RebuildStatus};
 pub use runtime::init;
 pub use sa::{SaAttr, SaAttrDef, SaByteswap, SA_MASTER_KEY, SA_MAX_ATTR_LEN, SA_MAX_TOTAL_LEN};
 pub use tx::{

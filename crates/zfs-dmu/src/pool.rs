@@ -36,6 +36,18 @@ pub enum Layout {
         /// 1 (`raidz1`), 2 (`raidz2`) or 3 (`raidz3`).
         parity: u8,
     },
+    /// One top-level dRAID vdev (`draid<parity>:<data>d:<spares>s`):
+    /// fixed-width redundancy groups of `data + parity` sectors, rotated
+    /// over every disk, plus `spares` disks' worth of distributed spare
+    /// space. Needs at least `data + parity + spares` vdevs (at most 255).
+    Draid {
+        /// 1 to 3.
+        parity: u8,
+        /// Data disks per redundancy group (at least 1).
+        data: u8,
+        /// Distributed spares (0 to 100).
+        spares: u8,
+    },
 }
 
 /// An imported storage pool.
@@ -587,6 +599,30 @@ pub(crate) fn vdev_root<P: AsRef<Path>>(
         }
     }
 
+    if let Layout::Draid {
+        parity,
+        data,
+        spares,
+    } = layout
+    {
+        let (p, d, s, n) = (
+            u64::from(parity),
+            u64::from(data),
+            u64::from(spares),
+            vdevs.len() as u64,
+        );
+        if !(1..=3).contains(&p) || d == 0 || s > 100 || n > 255 || n < p + d + s {
+            return Err(Error::invalid(
+                op,
+                format!(
+                    "draid{p}:{d}d:{s}s needs parity 1 to 3, at least one data disk, at most 100 \
+                     spares, and {} to 255 vdevs (got {n})",
+                    p + d + s
+                ),
+            ));
+        }
+    }
+
     let leaves = vdevs
         .iter()
         .map(|v| leaf_nvlist(op, v.as_ref()))
@@ -608,6 +644,29 @@ pub(crate) fn vdev_root<P: AsRef<Path>>(
             raidz.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
             raidz.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &leaves);
             vec![raidz]
+        }
+        Layout::Draid {
+            parity,
+            data,
+            spares,
+        } => {
+            let (p, d, s) = (u64::from(parity), u64::from(data), u64::from(spares));
+            // The smallest number of groups that fills a whole row of the
+            // non-spare disks (zpool's draid_config_by_type).
+            let width = leaves.len() as u64 - s;
+            let mut groups = 1;
+            while groups * (d + p) % width != 0 {
+                groups += 1;
+            }
+            let draid = NvList::new();
+            draid.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(sys::VDEV_TYPE_DRAID));
+            draid.add_u64(sys::ZPOOL_CONFIG_NPARITY, p);
+            draid.add_u64(sys::ZPOOL_CONFIG_DRAID_NDATA, d);
+            draid.add_u64(sys::ZPOOL_CONFIG_DRAID_NSPARES, s);
+            draid.add_u64(sys::ZPOOL_CONFIG_DRAID_NGROUPS, groups);
+            draid.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
+            draid.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &leaves);
+            vec![draid]
         }
     };
     let root = NvList::new();
