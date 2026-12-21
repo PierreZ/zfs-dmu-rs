@@ -977,6 +977,19 @@ bindings).
   aborts with "dirtying dbuf ... but not tx_held". Hold it with
   `dmu_tx_hold_zap(tx, DMU_NEW_OBJECT, B_TRUE, NULL)` (`hold_new_zap`). The
   Rust API keeps object and ZAP reservations apart.
+- **The empty ZAP key is not a key.** A micro ZAP marks its free chunks with
+  an empty name, so `zap_add(..., "")` trips an `ASSERT` in `mzap_addent`.
+  The Rust API refuses empty keys.
+- **Do not free past the end.** `dmu_free_range` over a range that ends
+  beyond the object's last block zeroes a "partial tail block" the block
+  tree cannot address (an `ASSERT` in `dbuf_dirty`). The ZPL clamps every
+  free to the file size first, and so does `Tx::free_range`.
+- **An oversized transaction waits forever.** `dmu_tx_hold_free` charges
+  memory for every level-1 block in the range, holes or not, so a hold over
+  a terabyte reserves tens of GiB. `dmu_tx_assign(DMU_TX_WAIT)` then retries
+  forever, because the reservation can never be granted. The Rust API clamps
+  free holds to the object's size, and `TxBuilder::assign` gives up with
+  `ERESTART` after `MAX_ASSIGN_WAITS` waits instead of hanging.
 - **`objects()` reads synced state.** Objects allocated in a txg that has not
   synced may be missing from the iteration.
 

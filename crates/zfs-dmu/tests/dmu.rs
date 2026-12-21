@@ -1598,3 +1598,204 @@ fn sending_an_encrypted_dataset_decrypts_it() {
     let copy = dst.open_objset_readonly("copy").unwrap();
     assert_eq!(copy.read_vec(obj, 0, data.len()).unwrap(), data);
 }
+
+/// Random holds followed by random operations, many of them invalid
+/// (missing holds, wrong object kinds, freed or reserved objects, absurd
+/// offsets and sizes). Errors are expected; what must never happen is a
+/// libzpool VERIFY/ASSERT, which would abort the whole test process, or a
+/// hang. `FUZZ_LOG=1` prints every hold and operation, to find the culprit
+/// of a failing `ZFS_DMU_TEST_SEED`.
+#[test]
+fn random_api_misuse_never_aborts() {
+    let seed = seed();
+    eprintln!("random_api_misuse_never_aborts: ZFS_DMU_TEST_SEED={seed}");
+    let mut rng = Rng(seed ^ 0x5851f42d4c957f2d);
+    let (_dir, pool) = fresh_pool("misuse");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let mut known: Vec<u64> = vec![ROOT_ZAP];
+    let types = [
+        ObjectType::UINT8_DATA,
+        ObjectType::UINT64_METADATA,
+        ObjectType::ZAP_DATA,
+        ObjectType::ZAP_METADATA,
+        ObjectType::PLAIN_FILE_CONTENTS,
+        ObjectType::DIRECTORY_CONTENTS,
+        ObjectType::NONE,
+        ObjectType(0xff),
+    ];
+    let pick_obj = |rng: &mut Rng, known: &[u64]| match rng.below(16) {
+        0 => 0,
+        1 => rng.below(64),
+        2 => u64::MAX - rng.below(4),
+        3 => 1 << 48,
+        _ => known[rng.below(known.len() as u64) as usize],
+    };
+    let pick_off = |rng: &mut Rng| match rng.below(16) {
+        0 => u64::MAX - rng.below(1 << 20),
+        1 => 1 << 60,
+        _ => rng.below(1 << 22),
+    };
+    let pick_len = |rng: &mut Rng| match rng.below(16) {
+        0 => 0,
+        1 => u64::MAX,
+        2 => 1 << 40,
+        _ => rng.below(300_000) + 1,
+    };
+    let pick_name = |rng: &mut Rng| match rng.below(16) {
+        0 => String::new(),
+        1 => "x".repeat(300),
+        _ => format!("k{}", rng.below(20)),
+    };
+
+    let (mut failed_assigns, mut ops, mut oks) = (0, 0, 0);
+    for _ in 0..2000 {
+        // Most holds and operations target the same object and range, so
+        // that a good share of operations is actually covered by a hold.
+        let focus = (
+            pick_obj(&mut rng, &known),
+            pick_off(&mut rng),
+            pick_len(&mut rng),
+        );
+        let mut b = os.tx();
+        for _ in 0..rng.below(4) + 1 {
+            let (o, off, len) = if rng.below(3) > 0 {
+                focus
+            } else {
+                (
+                    pick_obj(&mut rng, &known),
+                    pick_off(&mut rng),
+                    pick_len(&mut rng),
+                )
+            };
+            let kind = rng.below(8);
+            if std::env::var_os("FUZZ_LOG").is_some() {
+                let info = os.object_info(o).ok().map(|i| {
+                    (
+                        i.data_block_size,
+                        i.indirection,
+                        i.max_offset,
+                        i.object_type,
+                    )
+                });
+                eprintln!("hold {kind} on {o} off {off} len {len} {info:?}");
+            }
+            match kind {
+                0 => {
+                    b.hold_write(o, off, len);
+                }
+                1 => {
+                    b.hold_free(o, off, len);
+                }
+                2 => {
+                    b.hold_bonus(o);
+                }
+                3 => {
+                    let n = pick_name(&mut rng);
+                    b.hold_zap(
+                        o,
+                        rng.below(2) == 0,
+                        (rng.below(2) == 0).then_some(n.as_str()),
+                    );
+                }
+                4 => {
+                    b.hold_new_object();
+                }
+                5 => {
+                    b.hold_new_zap();
+                }
+                6 => {
+                    b.hold_new_object_write(off, len);
+                }
+                _ => {
+                    b.mark_netfree();
+                }
+            }
+        }
+        if std::env::var_os("FUZZ_LOG").is_some() {
+            eprintln!(
+                "assign: allocated {} of {}",
+                pool.allocated_bytes(),
+                pool.capacity_bytes()
+            );
+        }
+        let Ok(mut tx) = b.assign() else {
+            failed_assigns += 1;
+            continue;
+        };
+        for _ in 0..rng.below(5) + 1 {
+            let (o, off, len) = if rng.below(3) > 0 {
+                focus
+            } else {
+                (
+                    pick_obj(&mut rng, &known),
+                    pick_off(&mut rng),
+                    pick_len(&mut rng),
+                )
+            };
+            let flen = len;
+            let len = len.min(200_000) as usize;
+            if std::env::var_os("FUZZ_LOG").is_some() {
+                let info = os.object_info(o).ok().map(|i| {
+                    (
+                        i.data_block_size,
+                        i.indirection,
+                        i.max_offset,
+                        i.object_type,
+                    )
+                });
+                eprintln!("op on {o} off {off} len {flen} info {info:?}");
+            }
+            let r = match rng.below(13) {
+                0 => tx
+                    .create_object_with(
+                        types[rng.below(types.len() as u64) as usize],
+                        [512, 4096, 131072, 3000, 0][rng.below(5) as usize],
+                        [0u16, 64, 320, 1000][rng.below(4) as usize],
+                    )
+                    .map(|n| known.push(n)),
+                1 => tx
+                    .create_zap(types[rng.below(types.len() as u64) as usize])
+                    .map(|n| known.push(n)),
+                2 => tx.write(o, off, &vec![0xab; len]),
+                3 => tx.write_logged(o, off, &vec![0xcd; len.min(70_000)]),
+                4 => tx.write_bonus(o, &vec![1; [0usize, 8, 320, 4000][rng.below(4) as usize]]),
+                5 => tx.free_range(o, off, flen),
+                6 => tx.free_object(o),
+                7 => tx.modify_block(o, off, |_, b| b.fill(7)),
+                8 => tx.zap_add_u64(o, &pick_name(&mut rng), 1),
+                9 => tx.zap_update_u64s(o, &pick_name(&mut rng), &vec![2; len % 2000]),
+                10 => tx.zap_update_bytes(o, &pick_name(&mut rng), &vec![3; len % 9000]),
+                11 => tx.zap_remove(o, &pick_name(&mut rng)),
+                _ => tx.zap_update_u64(o, &pick_name(&mut rng), 4),
+            };
+            ops += 1;
+            oks += r.is_ok() as u32;
+        }
+        match rng.below(10) {
+            0 => {
+                tx.commit_sync();
+            }
+            _ => {
+                tx.commit();
+            }
+        }
+        // Reads with absurd arguments must fail cleanly too.
+        let o = pick_obj(&mut rng, &known);
+        let _ = os.read_vec(
+            o,
+            pick_off(&mut rng),
+            (pick_len(&mut rng) % 100_000) as usize,
+        );
+        let _ = os.object_info(o);
+        let _ = os.read_bonus(o);
+        let _ = os.zap_lookup_u64(o, &pick_name(&mut rng));
+        let _ = os.with_block(o, pick_off(&mut rng), |_, b| b.len());
+        let _ = os.next_data(o, pick_off(&mut rng));
+        if rng.below(20) == 0 {
+            os.sync();
+        }
+    }
+    let _ = os.commit_log();
+    eprintln!("{failed_assigns} refused assigns, {oks}/{ops} operations succeeded");
+}

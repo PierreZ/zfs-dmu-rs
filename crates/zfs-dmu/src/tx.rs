@@ -51,6 +51,12 @@ pub const fn max_bonus_len(dnode_size: u32) -> u32 {
     dnode_size - 64 - 128
 }
 
+/// How many times [`TxBuilder::assign`] waits for room (a txg sync, the
+/// write throttle, a busy dnode) before giving up with `ERESTART`.
+pub const MAX_ASSIGN_WAITS: u32 = 1000;
+
+const ERESTART: i32 = 85;
+
 /// Largest range a single write hold may cover (`DMU_MAX_ACCESS`, 64 MiB).
 pub const MAX_ACCESS: u64 = sys::DMU_MAX_ACCESS as u64;
 
@@ -248,7 +254,20 @@ impl<'os> TxBuilder<'os> {
             self.fail(Error::invalid("dmu_tx_hold_free", "offset + len overflows"));
             return self;
         }
-        unsafe { sys::dmu_tx_hold_free(self.tx.as_ptr(), object, offset, len) };
+        // dmu_tx_hold_free's estimate grows with the length of the range,
+        // allocated or not: a hold over a terabyte of holes reserves tens
+        // of GiB, which the pool can never grant, and dmu_tx_assign with
+        // DMU_TX_WAIT then waits for it forever. Past the object's last
+        // block there is nothing to free, so ask for "to the end" instead
+        // (bounded by the object's size). The recorded hold keeps the range
+        // the caller asked for.
+        let max_offset = self.os.object_info(object).map_or(0, |i| i.max_offset);
+        let declared = if len != OBJECT_END && offset + len > max_offset {
+            OBJECT_END
+        } else {
+            len
+        };
+        unsafe { sys::dmu_tx_hold_free(self.tx.as_ptr(), object, offset, declared) };
         self.holds.push(Hold::Free {
             object,
             offset,
@@ -328,7 +347,11 @@ impl<'os> TxBuilder<'os> {
     }
 
     /// Assign the transaction to the open txg, waiting for room if needed
-    /// (`dmu_tx_assign(tx, DMU_TX_WAIT)`).
+    /// (like `dmu_tx_assign(tx, DMU_TX_WAIT)`). Unlike libzpool, which waits
+    /// forever, it fails with `ERESTART` after [`MAX_ASSIGN_WAITS`] waits: a
+    /// transaction that reserves more than the pool can ever grant (for
+    /// example a free over a huge range of a sparse object) would otherwise
+    /// hang.
     pub fn assign(self) -> Result<Tx<'os>> {
         self.assign_with(sys::DMU_TX_WAIT)
     }
@@ -347,9 +370,34 @@ impl<'os> TxBuilder<'os> {
         if self.os.is_readonly() {
             return Err(Error::from_errno("dmu_tx_assign", 30 /* EROFS */));
         }
-        check("dmu_tx_assign", unsafe {
-            sys::dmu_tx_assign(self.tx.as_ptr(), flags)
-        })?;
+        if flags == sys::DMU_TX_WAIT {
+            // dmu_tx_assign(DMU_TX_WAIT) retries forever, and a transaction
+            // whose reservation the pool can never grant (more space or
+            // memory than there is) never gets through: the caller hangs.
+            // Do the same retry loop ourselves (try, dmu_tx_wait, try
+            // again: what dmu_tx_assign does internally), but give up
+            // after MAX_ASSIGN_WAITS waits.
+            let mut waits = 0;
+            loop {
+                let rc = unsafe { sys::dmu_tx_assign(self.tx.as_ptr(), sys::DMU_TX_NOWAIT) };
+                if rc != ERESTART {
+                    check("dmu_tx_assign", rc)?;
+                    break;
+                }
+                if waits == MAX_ASSIGN_WAITS {
+                    return Err(Error::from_errno("dmu_tx_assign", rc).with_detail(format!(
+                        "still not assignable after waiting for {MAX_ASSIGN_WAITS} txgs: the \
+                         holds reserve more than the pool can grant; split the work"
+                    )));
+                }
+                waits += 1;
+                unsafe { sys::dmu_tx_wait(self.tx.as_ptr()) };
+            }
+        } else {
+            check("dmu_tx_assign", unsafe {
+                sys::dmu_tx_assign(self.tx.as_ptr(), flags)
+            })?;
+        }
         let me = std::mem::ManuallyDrop::new(self);
         Ok(Tx {
             os: me.os,
@@ -749,12 +797,27 @@ impl<'os> Tx<'os> {
             self.free_declared(object, offset, len),
             || format!("free of {len} bytes at {offset} in object {object}"),
         )?;
-        if self.os.object_info(object)?.object_type.is_zap() {
+        let info = self.os.object_info(object)?;
+        if info.object_type.is_zap() {
             return Err(Error::invalid(
                 "dmu_free_range",
                 format!("object {object} is a ZAP: use free_object or the zap_* calls"),
             ));
         }
+        // Clamp the range to the object's blocks, like the ZPL clamps to
+        // the file size. Past the last block there is nothing to free, but
+        // dnode_free_range would still zero a "partial tail block" far
+        // beyond what the block tree addresses, and trip an ASSERT in
+        // dbuf_dirty. Turning the range into a free to the end of the object
+        // is no better: that truncation dirties indirect blocks at the end
+        // of the address space, outside the declared hold.
+        let len = if len == OBJECT_END {
+            len
+        } else if offset >= info.max_offset {
+            return Ok(());
+        } else {
+            len.min(info.max_offset - offset)
+        };
         let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
         check("dmu_free_range", unsafe {
             sys::dmu_free_range(self.os.raw(), object, offset, len, self.tx.as_ptr())

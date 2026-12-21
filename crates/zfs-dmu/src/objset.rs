@@ -635,6 +635,12 @@ pub(crate) fn tag_ptr(tag: &u8) -> *const c_void {
 }
 
 pub(crate) fn zap_key(op: &'static str, name: &str) -> Result<CString> {
+    // A micro ZAP marks free chunks with an empty name: adding "" to one
+    // trips an ASSERT in mzap_addent (the key "already exists" in every
+    // free chunk), and lookups of "" can never succeed.
+    if name.is_empty() {
+        return Err(Error::invalid(op, "ZAP keys cannot be empty"));
+    }
     // ZAP_MAXNAMELEN is 256 including the NUL for regular ZAPs.
     if name.len() >= 256 {
         return Err(Error::invalid(op, "ZAP keys are limited to 255 bytes"));
