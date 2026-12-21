@@ -162,6 +162,19 @@ the log points to, ends the replay. The records after it are lost if the
 machine also crashes before the next transaction group. Snapshots keep pointing to the damaged blocks after a
 repair.
 
+### Copies that diverged
+
+Rot is not the only way for two copies of a chunk to differ: one can have
+missed an append. `block_sums` tells without reading either copy. ZFS already
+has the checksum of every block in the block above it, so comparing a 64 MiB
+chunk takes 512 checksums, and `BlockSums::diff` gives the ranges to fetch.
+
+The two checks complete each other. Rot leaves the checksum as it was, so
+`block_sums` does not see it, and a scrub does. A copy that diverged is
+perfectly valid for ZFS, so a scrub does not see it, and `block_sums` does.
+The checksums cover the compressed blocks: both stores need the same block
+size, dataset properties and sector size. Encrypted copies never match.
+
 ## 7. Numbers
 
 From `nix run .#logstore`, on a file-backed pool in a small cloud VM. Take the

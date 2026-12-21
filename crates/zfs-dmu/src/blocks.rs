@@ -329,6 +329,9 @@ pub(crate) unsafe extern "C" fn visit_trampoline(
     let info = BlockPointer::decode(&*bp, &*zb);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.f)(&info))) {
         Ok(Visit::Continue) => 0,
+        // traverse_dataset takes TRAVERSE_VISIT_NO_CHILDREN for an error when
+        // the block is a hole, which has no children anyway.
+        Ok(Visit::SkipChildren) if info.hole => 0,
         Ok(Visit::SkipChildren) => sys::TRAVERSE_VISIT_NO_CHILDREN,
         Ok(Visit::Stop) => {
             state.stopped = true;

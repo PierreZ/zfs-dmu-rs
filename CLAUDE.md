@@ -80,6 +80,9 @@ tracked files.
   that another live transaction may write or free (`Objset::writers`,
   registered by `hold_write`/`hold_free`/`hold_clone` and the long frees).
   Any new call that frees or overwrites object data must register there.
+- Nothing may read block pointers of a live objset while a transaction group
+  syncs (`StillPool` in `objset.rs`, used by `traverse`): reading a block that
+  is still being written makes `arc_write_done` abort.
 - Tests share one libzpool per process and run in parallel: every test needs
   a unique pool name (`fresh_pool` in `tests/dmu.rs`).
 
