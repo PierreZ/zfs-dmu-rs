@@ -262,6 +262,24 @@ These are the same functions the `zpool` ioctls call, and they refuse what
 would lose data (offlining the last good copy: `EBUSY`; a smaller disk:
 `EOVERFLOW`; detaching from a non-mirror: `ENOTSUP`).
 
+**Removing a disk.** *Example:
+[`removal`](../crates/zfs-dmu/examples/removal.rs), tests `device_removal`
+and `device_removal_refused_with_raidz`.* Block pointers are immutable, so
+`zpool remove` (`spa_vdev_remove`, `Pool::remove_vdev`, `vdev_removal.c`)
+cannot rewrite the DVAs that name the vdev it removes. It copies the vdev's
+allocated segments to the other vdevs instead, in syncing context, and
+records where each segment went in an **indirect mapping** (one 24-byte entry
+per contiguous segment: 72 bytes for 24 MiB in the example). The vdev stays
+in the tree as an `indirect` vdev with no disk behind it, and keeps its
+index: every old DVA still names it, and `vdev_indirect.c` translates the
+read. The example deletes the file afterwards and the pool still imports and
+reads everything. Frees and rewrites make segments *obsolete*; the mapping is
+condensed once it is over `zfs_condense_min_mapping_bytes` (128 KiB) and 25%
+obsolete. The design forbids what the mapping cannot express: no removal
+when the pool has a RAID-Z or dRAID vdev or mixed sector sizes, and no new
+RAID-Z vdev once a vdev was removed (`EINVAL`), and none while a checkpoint
+exists. A log vdev is simply dropped once its blocks are freed.
+
 **The uberblock.** The root of the tree is the *uberblock*. Each vdev has four
 copies of the **label** (two at the start of the device, two at the end), and
 each label holds a 128 KiB ring of uberblocks. Every transaction group that
@@ -1217,6 +1235,7 @@ Limits:
 | `spa_vdev_attach` on a raidz vdev, `spa_raidz_expand_get_stats` | `Pool::expand_raidz`, `Pool::raidz_expansion`, `Pool::wait_raidz_expansion` | Stats read from the `spa_get_stats` config |
 | `spa_vdev_add` with `alloc_bias` / `is_log` | `Pool::add_class_vdevs(vdevs, layout, VdevClass)` | special, dedup or log; a log is a disk or a mirror |
 | `metaslab_class_get_alloc(spa_{normal,special,dedup,log}_class)` | `Pool::class_allocated` | |
+| `spa_vdev_remove`, `spa_vdev_remove_cancel`, `ZPOOL_CONFIG_REMOVAL_STATS` | `Pool::remove_vdev`, `Pool::cancel_removal`, `Pool::removal_status`, `Pool::wait_removal` | Removes the top-level vdev holding the given leaf |
 | `spa_vdev_trim`, `spa_vdev_initialize` | `Pool::trim(LeafCommand, rate)`, `Pool::initialize(LeafCommand)`, `Pool::wait_trim`, `Pool::wait_initialize` | Every file/disk leaf; progress in `VdevStatus::trim` / `initialize` |
 | `spa_vdev_attach(replacing, rebuild)` with a `dspare` leaf, `vdev_rebuild_stat_t` | `Pool::replace_with_distributed_spare`, `Pool::rebuild_status`, `Pool::wait_rebuild` | Sequential rebuild, then an automatic scrub |
 | `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |

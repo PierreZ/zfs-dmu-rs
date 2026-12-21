@@ -64,7 +64,7 @@
             program = "${pkg}/bin/zfs-dmu-${name}";
             meta.description = "zfs-dmu example: ${name}";
           };
-          names = [ "hello" "objects" "snapshots" "txg" "tree" "inspect" "concurrency" "kv" "blocks" "changes" "clones" "rollback" "bench" "properties" "dnodes" "encryption" "selfheal" "replicate" "dbufs" "zil" "attributes" "resilver" "throttle" "checkpoint" "reflink" "layout" "raidz" "classes" "draid" "trim" ];
+          names = [ "hello" "objects" "snapshots" "txg" "tree" "inspect" "concurrency" "kv" "blocks" "changes" "clones" "rollback" "bench" "properties" "dnodes" "encryption" "selfheal" "replicate" "dbufs" "zil" "attributes" "resilver" "throttle" "checkpoint" "reflink" "layout" "raidz" "classes" "draid" "trim" "removal" ];
         in
         nixpkgs.lib.genAttrs names app // { default = app "hello"; });
 
@@ -92,7 +92,7 @@
           # Every example is a self-contained experiment: run them all.
           examples = pkgs.runCommand "zfs-dmu-examples" { } ''
             export TMPDIR=$(mktemp -d)
-            for ex in hello objects snapshots txg tree inspect concurrency blocks changes clones rollback properties dnodes encryption selfheal replicate zil attributes resilver checkpoint reflink layout raidz classes draid trim; do
+            for ex in hello objects snapshots txg tree inspect concurrency blocks changes clones rollback properties dnodes encryption selfheal replicate zil attributes resilver checkpoint reflink layout raidz classes draid trim removal; do
               echo "=== $ex"
               ${pkg}/bin/zfs-dmu-$ex
             done
