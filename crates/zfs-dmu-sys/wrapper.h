@@ -13,6 +13,7 @@
 #include <sys/fs/zfs.h>
 #include <sys/spa.h>
 #include <sys/vdev.h>
+#include <sys/spa_checkpoint.h>
 #include <sys/txg.h>
 #include <sys/dmu.h>
 #include <sys/zap.h>

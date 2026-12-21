@@ -2509,3 +2509,50 @@ fn split_a_mirror_into_a_new_pool() {
     copy.destroy().unwrap();
     pool.destroy().unwrap();
 }
+
+#[test]
+fn checkpoint_and_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = Pool::create_file_vdev(dir.path().join("a"), VDEV_SIZE).unwrap();
+    let pool = Pool::create("ckpt-test", std::slice::from_ref(&a)).unwrap();
+    pool.create_objset("keep").unwrap();
+    pool.create_objset("doomed").unwrap();
+    let data = noise(1 << 20, 31);
+    let obj = new_object_with(&pool.open_objset("keep").unwrap(), &data, 131072);
+    pool.sync();
+
+    assert_eq!(pool.checkpoint_status().state, "none");
+    // Discard path first.
+    pool.checkpoint().unwrap();
+    assert_eq!(pool.checkpoint().unwrap_err().errno(), 1024);
+    pool.discard_checkpoint().unwrap();
+    pool.wait_checkpoint_discarded();
+    assert_eq!(pool.checkpoint_status().state, "none");
+
+    pool.checkpoint().unwrap();
+    assert_eq!(pool.checkpoint_status().state, "exists");
+    // Attaching (and detaching, splitting) is refused while it exists.
+    let b = Pool::create_file_vdev(dir.path().join("b"), VDEV_SIZE).unwrap();
+    assert_eq!(pool.attach(&a, &b).unwrap_err().errno(), 1024);
+    {
+        let os = pool.open_objset("keep").unwrap();
+        overwrite(&os, obj, 0, &[0u8; 1 << 20]);
+    }
+    pool.destroy_objset("doomed").unwrap();
+    pool.sync();
+    // The overwritten blocks are held by the checkpoint.
+    assert!(pool.checkpoint_status().space > 0);
+    pool.export().unwrap();
+
+    let pool = Pool::import_rewind_to_checkpoint("ckpt-test", &[dir.path()]).unwrap();
+    assert_eq!(pool.checkpoint_status().state, "none");
+    pool.open_objset("doomed").unwrap();
+    assert_eq!(
+        pool.open_objset("keep")
+            .unwrap()
+            .read_vec(obj, 0, data.len())
+            .unwrap(),
+        data
+    );
+    pool.destroy().unwrap();
+}

@@ -124,6 +124,14 @@ impl Pool {
     /// loaded and already has a pool with this name imported, the import is
     /// refused.
     pub fn import<P: AsRef<Path>>(name: &str, search_dirs: &[P]) -> Result<Pool> {
+        Self::import_with_flags(name, search_dirs, sys::ZFS_IMPORT_NORMAL as u64)
+    }
+
+    pub(crate) fn import_with_flags<P: AsRef<Path>>(
+        name: &str,
+        search_dirs: &[P],
+        flags: u64,
+    ) -> Result<Pool> {
         runtime::init();
         let cname = pool_name("spa_import", name)?;
         if search_dirs.is_empty() {
@@ -172,12 +180,7 @@ impl Pool {
         }
         let props = no_cachefile_props();
         check("spa_import", unsafe {
-            sys::spa_import(
-                cname.as_ptr() as *mut _,
-                config.0,
-                props.0,
-                sys::ZFS_IMPORT_NORMAL as u64,
-            )
+            sys::spa_import(cname.as_ptr() as *mut _, config.0, props.0, flags)
         })?;
         Ok(Pool {
             name: cname,

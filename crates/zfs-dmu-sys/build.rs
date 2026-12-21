@@ -56,6 +56,9 @@ fn main() {
         .allowlist_var("SPA_(MINDEVSIZE|MINBLOCKSIZE|MAXBLOCKSIZE|OLD_MAXBLOCKSIZE|VERSION)")
         // Pool discovery (libzutil, bundled in libzpool).
         .allowlist_function("zpool_(find_config|search_import|read_label)")
+        .allowlist_function("spa_checkpoint(_discard|_get_stats)?")
+        .allowlist_type("pool_checkpoint_stat_t|checkpoint_state_t")
+        .allowlist_var("CS_.*")
         .allowlist_function("spa_vdev_(add|attach|detach|split_mirror)|vdev_(online|offline)")
         .allowlist_var("ZFS_(ONLINE|OFFLINE)_.*")
         .allowlist_function("libpc_error_description")
