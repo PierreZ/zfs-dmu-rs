@@ -3283,6 +3283,12 @@ fn trim_and_initialize() {
         assert!(p.bytes_done >= 32 << 20, "{p:?}");
     }
     let trimmed = du();
+    // A new pass may start right after one finished, even though the old
+    // thread may still be exiting (libzpool says EBUSY until it has).
+    for _ in 0..10 {
+        pool.trim(LeafCommand::Start, 0).unwrap();
+        pool.wait_trim().unwrap();
+    }
     assert!(trimmed + (24 << 20) < written, "{trimmed} vs {written}");
 
     pool.initialize(LeafCommand::Start).unwrap();
@@ -3311,5 +3317,107 @@ fn trim_and_initialize() {
     assert_eq!(e.errno(), 30, "{e}");
     pool.wait_trim().unwrap();
     drop(os);
+    pool.destroy().unwrap();
+}
+
+#[test]
+fn device_removal() {
+    use zfs_dmu::Layout;
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |n: &str| Pool::create_file_vdev(dir.path().join(n), VDEV_SIZE).unwrap();
+    let pool = Pool::create("removal-test", &[mk("a"), mk("b")]).unwrap();
+    assert!(pool.removal_status().is_none());
+    assert_eq!(
+        pool.cancel_removal().unwrap_err().errno(),
+        55 /* ENOTACTIVE */
+    );
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let data: Vec<u8> = (0..24u32 << 20)
+        .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
+        .collect();
+    let mut b = os.tx();
+    b.hold_new_object()
+        .hold_new_object_write(0, data.len() as u64);
+    let mut tx = b.assign().unwrap();
+    let obj = tx
+        .create_object_with(ObjectType::UINT8_DATA, 131072, 0)
+        .unwrap();
+    tx.write(obj, 0, &data).unwrap();
+    tx.commit_sync();
+
+    pool.remove_vdev(dir.path().join("b")).unwrap();
+    let st = pool.wait_removal().unwrap();
+    assert_eq!(st.state, "finished");
+    assert_eq!(st.vdev, 1);
+    assert!(st.copied > 0 && st.copied == st.to_copy, "{st:?}");
+    let tree = pool.vdev_tree().unwrap();
+    assert_eq!(tree.children[1].kind, "indirect");
+    assert_eq!(tree.leaves().iter().filter(|v| v.path.is_some()).count(), 1);
+    // The only top-level vdev left cannot go, nor can a removed one.
+    assert_eq!(
+        pool.remove_vdev(dir.path().join("a")).unwrap_err().errno(),
+        22
+    );
+    assert_eq!(
+        pool.remove_vdev(dir.path().join("b")).unwrap_err().errno(),
+        2
+    );
+
+    // Old DVAs still name vdev 1 and read through the mapping, also after
+    // the disk is deleted.
+    drop(os);
+    pool.export().unwrap();
+    std::fs::remove_file(dir.path().join("b")).unwrap();
+    let pool = Pool::import("removal-test", &[dir.path()]).unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let mut on_removed = 0;
+    os.traverse(0, |bp| {
+        if bp.bookmark.object == obj && bp.dvas.iter().any(|d| d.vdev == 1) {
+            on_removed += 1;
+        }
+        zfs_dmu::Visit::Continue
+    })
+    .unwrap();
+    assert!(on_removed > 0);
+    let mut back = vec![0; data.len()];
+    os.read(obj, 0, &mut back).unwrap();
+    assert!(back == data);
+    pool.scrub().unwrap();
+    assert_eq!(pool.wait_scan().errors, 0);
+
+    // A checkpoint blocks removals.
+    pool.add_vdevs(&[mk("c")], Layout::Stripe).unwrap();
+    pool.checkpoint().unwrap();
+    let e = pool.remove_vdev(dir.path().join("c")).unwrap_err();
+    assert_eq!(e.errno(), 1024 /* ZFS_ERR_CHECKPOINT_EXISTS */, "{e}");
+    pool.discard_checkpoint().unwrap();
+    pool.wait_checkpoint_discarded();
+    // Once a vdev was removed, RAID-Z vdevs can no longer be added.
+    let e = pool
+        .add_vdevs(&[mk("r0"), mk("r1")], Layout::Raidz { parity: 1 })
+        .unwrap_err();
+    assert_eq!(e.errno(), 22);
+    pool.remove_vdev(dir.path().join("c")).unwrap();
+    pool.wait_removal();
+    drop(os);
+    pool.destroy().unwrap();
+}
+
+#[test]
+fn device_removal_refused_with_raidz() {
+    use zfs_dmu::Layout;
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |n: &str| Pool::create_file_vdev(dir.path().join(n), VDEV_SIZE).unwrap();
+    let pool = Pool::create_with_layout(
+        "removal-raidz",
+        &[mk("r0"), mk("r1")],
+        Layout::Raidz { parity: 1 },
+    )
+    .unwrap();
+    pool.add_vdevs(&[mk("plain")], Layout::Stripe).unwrap();
+    let e = pool.remove_vdev(dir.path().join("plain")).unwrap_err();
+    assert_eq!(e.errno(), 22, "{e}");
+    assert!(pool.removal_status().is_none());
     pool.destroy().unwrap();
 }
