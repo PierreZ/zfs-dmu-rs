@@ -28,6 +28,7 @@ pub struct Objset<'pool> {
     os: NonNull<sys::objset_t>,
     name: CString,
     readonly: bool,
+    encrypted: bool,
     // The address of this box is the "tag" that identifies our hold on the
     // objset (libzpool tracks holders by tag when reference tracking is on).
     tag: Box<u8>,
@@ -55,13 +56,30 @@ impl<'pool> Objset<'pool> {
                 name.as_ptr(),
                 sys::DMU_OST_OTHER,
                 readonly as sys::boolean_t,
-                1, // key_required: we never load encryption keys, so no encrypted objsets.
+                1, // decrypt: an encrypted objset needs its key loaded (EACCES otherwise)
                 tag_ptr(&tag),
                 &mut os,
             )
         })
-        .map_err(|e| e.with_detail(name.to_string_lossy().into_owned()))?;
+        .map_err(|e| {
+            let n = name.to_string_lossy();
+            if e.errno() == crate::error::libc_errno::EACCES {
+                e.with_detail(format!(
+                    "{n} is encrypted and its key is not loaded (Pool::load_key)"
+                ))
+            } else {
+                e.with_detail(n.into_owned())
+            }
+        })?;
         let os = NonNull::new(os).expect("dmu_objset_own returned NULL");
+        let encrypted = unsafe {
+            let dp = sys::dmu_objset_pool(os.as_ptr());
+            sys::dsl_pool_config_enter(dp, tag_ptr(&tag));
+            let crypt =
+                crate::props::crypt_stat(sys::dmu_objset_ds(os.as_ptr()), sys::ZFS_PROP_ENCRYPTION);
+            sys::dsl_pool_config_exit(dp, tag_ptr(&tag));
+            crypt != sys::ZIO_CRYPT_OFF as u64
+        };
         // Like a zvol being opened: open the intent log, and replay what a
         // crash left in it.
         let zil = if readonly {
@@ -73,6 +91,7 @@ impl<'pool> Objset<'pool> {
             os,
             name,
             readonly,
+            encrypted,
             tag,
             buf_lock: RwLock::new(()),
             zil,
@@ -87,6 +106,13 @@ impl<'pool> Objset<'pool> {
     /// Full name of the objset (`pool/dataset` or `pool/dataset@snapshot`).
     pub fn name(&self) -> &str {
         self.name.to_str().unwrap_or("<non-utf8>")
+    }
+
+    /// Is this objset encrypted? Only objects of an encrypting type
+    /// ([`ObjectType::is_encrypted`](crate::ObjectType::is_encrypted)) can be
+    /// created in it.
+    pub fn is_encrypted(&self) -> bool {
+        self.encrypted
     }
 
     /// Was this objset opened read-only?

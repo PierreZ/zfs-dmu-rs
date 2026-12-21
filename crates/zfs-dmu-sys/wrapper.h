@@ -18,6 +18,7 @@
 #include <sys/dsl_destroy.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
+#include <sys/dsl_crypt.h>
 #include <sys/dsl_pool.h>
 #include <sys/dmu_traverse.h>
 #include <libnvpair.h>

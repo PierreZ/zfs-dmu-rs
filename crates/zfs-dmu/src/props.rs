@@ -60,6 +60,33 @@ fn parse_size(s: &str) -> Option<u64> {
     digits.parse::<u64>().ok()?.checked_mul(1 << shift)
 }
 
+/// Read one integer property reported by `dsl_dataset_crypt_stats`, or its
+/// default when the dataset does not report it (unencrypted datasets).
+///
+/// # Safety
+/// `ds` must be held and the pool configuration lock held.
+pub(crate) unsafe fn crypt_stat(ds: *mut sys::dsl_dataset, p: sys::zfs_prop_t) -> u64 {
+    unsafe {
+        let nv = sys::fnvlist_alloc();
+        sys::dsl_dataset_crypt_stats(ds, nv);
+        let mut entry = ptr::null_mut();
+        let mut v = sys::zfs_prop_default_numeric(p);
+        if sys::nvlist_lookup_nvlist(nv, sys::zfs_prop_to_name(p), &mut entry) == 0 {
+            sys::nvlist_lookup_uint64(entry, c"value".as_ptr(), &mut v);
+        }
+        sys::fnvlist_free(nv);
+        v
+    }
+}
+
+/// Properties that `dsl_dataset_crypt_stats` reports (the integer ones).
+const CRYPTO_PROPS: [sys::zfs_prop_t; 4] = [
+    sys::ZFS_PROP_ENCRYPTION,
+    sys::ZFS_PROP_KEYSTATUS,
+    sys::ZFS_PROP_KEYFORMAT,
+    sys::ZFS_PROP_PBKDF2_ITERS,
+];
+
 impl Pool {
     /// Set a property on the dataset `<pool>/<dataset>` (`""` for the
     /// pool's root dataset), like `zfs set name=value`. Children inherit it.
@@ -113,6 +140,9 @@ impl Pool {
     /// The effective value of a property of `<pool>/<dataset>` (set
     /// locally, inherited, or the default), formatted like `zfs get`
     /// (`"lz4"`, `"131072"`).
+    ///
+    /// The encryption properties (`encryption`, `keystatus`, `keyformat`,
+    /// `pbkdf2iters`) are read from the dataset's crypto key object.
     pub fn property(&self, dataset: &str, name: &str) -> Result<String> {
         const OP: &str = "dsl_prop_get_integer";
         let ds = self.dataset_name(OP, dataset)?;
@@ -125,9 +155,20 @@ impl Pool {
             ));
         }
         let mut v = 0u64;
-        check(OP, unsafe {
-            sys::dsl_prop_get_integer(ds.as_ptr(), cname.as_ptr(), &mut v, ptr::null_mut())
-        })?;
+        if CRYPTO_PROPS.contains(&p) {
+            // Not stored as properties: they live in the dataset's crypto
+            // key object, and `zfs get` reads them through
+            // dsl_dataset_crypt_stats. Unencrypted datasets report nothing,
+            // which means the default (`off`, `none`).
+            const OP: &str = "dsl_dataset_crypt_stats";
+            v = self
+                .with_dataset_hold(&ds, |dsp| unsafe { crypt_stat(dsp, p) })
+                .map_err(|rc| Error::from_errno(OP, rc))?;
+        } else {
+            check(OP, unsafe {
+                sys::dsl_prop_get_integer(ds.as_ptr(), cname.as_ptr(), &mut v, ptr::null_mut())
+            })?;
+        }
         if ty == sys::PROP_TYPE_INDEX {
             let mut s: *const std::os::raw::c_char = ptr::null();
             if unsafe { sys::zfs_prop_index_to_string(p, v, &mut s) } == 0 && !s.is_null() {

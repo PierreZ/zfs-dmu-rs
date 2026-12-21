@@ -29,7 +29,7 @@ tracked files.
   Symbols from such headers are declared by hand in `src/lib.rs`
   (`spa_config_path`).
 - `crates/zfs-dmu`: the safe API (`pool.rs`, `objset.rs`, `tx.rs`, `zap.rs`,
-  `blocks.rs`, `datasets.rs`, `props.rs`, `health.rs`, `send.rs`, `zil.rs`, `types.rs`),
+  `blocks.rs`, `crypto.rs`, `datasets.rs`, `props.rs`, `health.rs`, `send.rs`, `zil.rs`, `types.rs`),
   with tests in `tests/dmu.rs` and examples in `examples/`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.
@@ -58,6 +58,9 @@ tracked files.
   new call that modifies object data in place must take it exclusively.
 - `Pool::import` uses our own `pool_config_ops` (see `pool.rs`): libzpool's
   `pool_active` fails without `/dev/zfs`.
+- In an encrypted objset, only object types with `DMU_OT_IS_ENCRYPTED` are
+  allowed (`Tx::check_encrypted_type`): libzpool silently stores the others
+  in plaintext.
 - Tests share one libzpool per process and run in parallel: every test needs
   a unique pool name (`fresh_pool` in `tests/dmu.rs`).
 

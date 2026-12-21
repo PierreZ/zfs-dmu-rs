@@ -18,7 +18,7 @@ const OBJECTS: usize = 2000;
 const META: usize = 1024;
 
 fn meta(i: usize) -> Vec<u8> {
-    let mut x = i as u64 * 0x9e3779b97f4a7c15 + 1;
+    let mut x = (i as u64).wrapping_mul(0x9e3779b97f4a7c15) + 1;
     (0..META)
         .map(|_| {
             x ^= x << 13;

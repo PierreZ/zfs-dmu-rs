@@ -17,7 +17,8 @@
 //!
 //! * [`Pool`]: create, import, export and destroy pools; objsets, snapshots,
 //!   clones and promote; listing ([`Pool::datasets`], [`Pool::snapshots`]),
-//!   [`Pool::rollback`] and renames; dataset properties ([`Pool::set_property`]); send
+//!   [`Pool::rollback`] and renames; native encryption
+//!   ([`Pool::create_encrypted_objset`], [`Pool::load_key`]); dataset properties ([`Pool::set_property`]); send
 //!   streams ([`Pool::send`], [`Pool::receive`]); vdev health and scrubs
 //!   ([`Pool::vdev_tree`], [`Pool::scrub`]).
 //! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
@@ -71,6 +72,7 @@
 #![warn(missing_docs)]
 
 pub mod blocks;
+mod crypto;
 mod datasets;
 mod error;
 mod health;
@@ -85,6 +87,7 @@ pub mod zap;
 mod zil;
 
 pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
+pub use crypto::{Encryption, WRAPPING_KEY_LEN};
 pub use datasets::Snapshot;
 pub use error::{Error, Result};
 pub use health::{ScanStatus, VdevStatus, VDEV_LABEL_START_SIZE};

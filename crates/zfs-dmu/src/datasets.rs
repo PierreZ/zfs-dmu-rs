@@ -32,6 +32,32 @@ unsafe extern "C" fn collect_name(name: *const c_char, arg: *mut c_void) -> c_in
 }
 
 impl Pool {
+    /// Hold the dataset or snapshot `full` (a complete name) under the pool
+    /// configuration lock and run `f` on it. Returns the raw errno of
+    /// `dsl_dataset_hold` on failure.
+    pub(crate) fn with_dataset_hold<T>(
+        &self,
+        full: &CStr,
+        f: impl FnOnce(*mut sys::dsl_dataset) -> T,
+    ) -> std::result::Result<T, c_int> {
+        let tag = self as *const Self as *const c_void;
+        self.with_spa(|spa| unsafe {
+            let dp = sys::spa_get_dsl(spa);
+            sys::dsl_pool_config_enter(dp, tag);
+            let mut ds = ptr::null_mut();
+            let rc = sys::dsl_dataset_hold(dp, full.as_ptr(), tag, &mut ds);
+            let out = if rc == 0 {
+                let out = f(ds);
+                sys::dsl_dataset_rele(ds, tag);
+                Ok(out)
+            } else {
+                Err(rc)
+            };
+            sys::dsl_pool_config_exit(dp, tag);
+            out
+        })
+    }
+
     /// Run `dmu_objset_find` from `root` and return every name it visits.
     fn find_names(&self, root: &CStr, flags: u32) -> Result<Vec<String>> {
         let mut names: Vec<String> = Vec::new();
@@ -73,33 +99,19 @@ impl Pool {
         let fs = self.filesystem_name("dmu_objset_find", dataset)?;
         let fs_str = fs.to_str().unwrap().to_owned();
         let names = self.find_names(&fs, sys::DS_FIND_SNAPSHOTS)?;
-        let tag = self as *const Self as *const c_void;
         let mut out = Vec::new();
         for full in names {
             let Some(short) = full.strip_prefix(&format!("{fs_str}@")) else {
                 continue;
             };
             let cfull = CString::new(full.as_str()).unwrap();
-            let info = self.with_spa(|spa| unsafe {
-                let dp = sys::spa_get_dsl(spa);
-                sys::dsl_pool_config_enter(dp, tag);
-                let mut ds = ptr::null_mut();
-                let rc = sys::dsl_dataset_hold(dp, cfull.as_ptr(), tag, &mut ds);
-                let info = (rc == 0).then(|| {
-                    let info = dataset_info_of(ds, true);
-                    sys::dsl_dataset_rele(ds, tag);
-                    info
-                });
-                sys::dsl_pool_config_exit(dp, tag);
-                (rc, info)
-            });
-            match info {
-                (_, Some(info)) => out.push(Snapshot {
+            match self.with_dataset_hold(&cfull, |ds| unsafe { dataset_info_of(ds, true) }) {
+                Ok(info) => out.push(Snapshot {
                     name: short.to_owned(),
                     info,
                 }),
-                (libc_errno::ENOENT, None) => continue,
-                (rc, None) => return Err(Error::from_errno("dsl_dataset_hold", rc)),
+                Err(libc_errno::ENOENT) => continue,
+                Err(rc) => return Err(Error::from_errno("dsl_dataset_hold", rc)),
             }
         }
         out.sort_by_key(|s| s.info.creation_txg);
@@ -163,21 +175,9 @@ impl Pool {
     /// an open [`Objset`](crate::Objset), whose name would go stale. Racy by
     /// nature: it is a guard for the common mistake, not a lock.
     fn refuse_if_open(&self, op: &'static str, full: &CStr) -> Result<()> {
-        let tag = self as *const Self as *const c_void;
-        let (rc, held) = self.with_spa(|spa| unsafe {
-            let dp = sys::spa_get_dsl(spa);
-            sys::dsl_pool_config_enter(dp, tag);
-            let mut ds = ptr::null_mut();
-            let rc = sys::dsl_dataset_hold(dp, full.as_ptr(), tag, &mut ds);
-            let held = rc == 0 && {
-                let held = sys::dsl_dataset_long_held(ds) != 0;
-                sys::dsl_dataset_rele(ds, tag);
-                held
-            };
-            sys::dsl_pool_config_exit(dp, tag);
-            (rc, held)
-        });
-        check(op, rc)?;
+        let held = self
+            .with_dataset_hold(full, |ds| unsafe { sys::dsl_dataset_long_held(ds) != 0 })
+            .map_err(|rc| Error::from_errno(op, rc))?;
         if held {
             return Err(Error::from_errno(op, libc_errno::EBUSY)
                 .with_detail(format!("{} is open", full.to_string_lossy())));

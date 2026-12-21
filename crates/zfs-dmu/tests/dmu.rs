@@ -703,9 +703,12 @@ fn new_object_with(os: &zfs_dmu::Objset, data: &[u8], block_size: u32) -> u64 {
     tx.hold_new_object()
         .hold_new_object_write(0, data.len() as u64);
     let mut tx = tx.assign().unwrap();
-    let obj = tx
-        .create_object_with(ObjectType::UINT8_DATA, block_size, 0)
-        .unwrap();
+    let ty = if os.is_encrypted() {
+        ObjectType::UINT8_ENC_DATA
+    } else {
+        ObjectType::UINT8_DATA
+    };
+    let obj = tx.create_object_with(ty, block_size, 0).unwrap();
     tx.write(obj, 0, data).unwrap();
     tx.commit_sync();
     obj
@@ -1272,7 +1275,9 @@ fn zaps_cannot_be_corrupted_through_raw_data_calls() {
     assert_eq!(tx.assign().unwrap_err().errno(), 22);
     // A ZAP type is not a plain object.
     let mut tx = os.tx();
-    tx.hold_new_object().hold_new_object_write(0, 512);
+    tx.hold_new_object()
+        .hold_new_object_write(0, 512)
+        .hold_new_zap();
     let mut tx = tx.assign().unwrap();
     let e = tx
         .create_object_with(ObjectType::ZAP_DATA, 4096, 0)
@@ -1460,4 +1465,136 @@ fn list_rollback_and_rename() {
     assert!(pool.rename("c", "x@y").is_err());
     assert!(pool.rename_snapshot("c", "first", "bad/name").is_err());
     assert!(pool.rename("missing", "y").unwrap_err().is_not_found());
+}
+
+#[test]
+fn encrypted_objsets_need_their_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let vdev = Pool::create_file_vdev(dir.path().join("vdev0"), VDEV_SIZE).unwrap();
+    let name = "crypt-test";
+    let pool = Pool::create(name, std::slice::from_ref(&vdev)).unwrap();
+    let key = [7u8; zfs_dmu::WRAPPING_KEY_LEN];
+    pool.create_encrypted_objset("secret", zfs_dmu::Encryption::Aes256Gcm, &key)
+        .unwrap();
+    pool.create_objset("plain").unwrap();
+    // Uncompressed, so plaintext would be visible as-is on disk.
+    pool.set_property("secret", "compression", "off").unwrap();
+    pool.set_property("plain", "compression", "off").unwrap();
+    assert_eq!(
+        pool.property("secret", "encryption").unwrap(),
+        "aes-256-gcm"
+    );
+    assert_eq!(pool.property("plain", "encryption").unwrap(), "off");
+
+    {
+        let os = pool.open_objset("secret").unwrap();
+        assert!(os.is_encrypted());
+        assert!(!pool.open_objset("plain").unwrap().is_encrypted());
+        // Types that would be stored in plaintext are refused.
+        let mut tx = os.tx();
+        tx.hold_new_object().hold_new_zap().hold_new_zap();
+        let mut tx = tx.assign().unwrap();
+        assert!(tx.create_object(ObjectType::UINT8_DATA).is_err());
+        assert!(tx.create_zap(ObjectType::ZAP_DATA).is_err());
+        assert!(ObjectType::PLAIN_FILE_CONTENTS.is_encrypted());
+        assert!(!ObjectType::ZAP_METADATA.is_encrypted());
+        tx.create_zap(ObjectType::ZAP_ENC_DATA).unwrap();
+    }
+
+    let marker = b"MARKER-0123456789-the-plaintext-";
+    let data: Vec<u8> = marker.iter().copied().cycle().take(64 * 1024).collect();
+    let mut objs = Vec::new();
+    for ds in ["secret", "plain"] {
+        let os = pool.open_objset(ds).unwrap();
+        objs.push(new_object_with(&os, &data, 128 * 1024));
+    }
+    pool.export().unwrap();
+
+    // On disk: the plaintext is there for "plain", never for "secret".
+    let raw = std::fs::read(&vdev).unwrap();
+    let hits = raw.windows(marker.len()).filter(|w| *w == marker).count();
+    assert_eq!(
+        hits,
+        64 * 1024 / marker.len(),
+        "only the plain copy is readable"
+    );
+
+    let pool = Pool::import(name, &[dir.path()]).unwrap();
+    // Keys are not persistent: after an import the objset is locked.
+    let err = pool.open_objset("secret").unwrap_err();
+    assert_eq!(err.errno(), 13, "{err}");
+    assert_eq!(pool.load_key("secret", &[8u8; 32]).unwrap_err().errno(), 13);
+    pool.load_key("secret", &key).unwrap();
+    assert!(pool
+        .load_key("secret", &key)
+        .unwrap_err()
+        .is_already_exists());
+    {
+        let os = pool.open_objset("secret").unwrap();
+        assert_eq!(os.read_vec(objs[0], 0, data.len()).unwrap(), data);
+        assert_eq!(pool.unload_key("secret").unwrap_err().errno(), 16);
+    }
+    pool.unload_key("secret").unwrap();
+    assert_eq!(pool.open_objset("secret").unwrap_err().errno(), 13);
+    // Plain objsets have no key.
+    assert!(pool.load_key("plain", &key).is_err());
+    pool.destroy().unwrap();
+}
+
+#[test]
+fn new_zaps_need_their_own_reservation() {
+    let (_dir, pool) = fresh_pool("newzap");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    // A bonus hold on a new object does not cover zap_create (libzpool
+    // used to abort with "dirtying dbuf ... but not tx_held").
+    let mut tx = os.tx();
+    tx.hold_new_object();
+    let mut tx = tx.assign().unwrap();
+    assert_eq!(tx.create_zap(ObjectType::ZAP_DATA).unwrap_err().errno(), 22);
+    tx.create_object(ObjectType::UINT8_DATA).unwrap();
+    tx.commit();
+    // And a ZAP reservation is not an object reservation.
+    let mut tx = os.tx();
+    tx.hold_new_zap();
+    let mut tx = tx.assign().unwrap();
+    assert!(tx.create_object(ObjectType::UINT8_DATA).is_err());
+    tx.create_zap(ObjectType::ZAP_DATA).unwrap();
+    tx.commit();
+}
+
+#[test]
+fn sending_an_encrypted_dataset_decrypts_it() {
+    let (dir, src) = fresh_pool("encsend-src");
+    let (_dir2, dst) = fresh_pool("encsend-dst");
+    let key = [3u8; zfs_dmu::WRAPPING_KEY_LEN];
+    src.create_encrypted_objset("vault", zfs_dmu::Encryption::Aes128Gcm, &key)
+        .unwrap();
+    src.set_property("vault", "compression", "off").unwrap();
+    let marker = b"SEND-MARKER-0123456789abcdefghij";
+    let data: Vec<u8> = marker.iter().copied().cycle().take(32 * 1024).collect();
+    let obj = {
+        let os = src.open_objset("vault").unwrap();
+        new_object_with(&os, &data, 128 * 1024)
+    };
+    src.snapshot("vault", "s1").unwrap();
+
+    // A regular stream carries plaintext, so it needs the key...
+    let stream = dir.path().join("s1.zstream");
+    src.send(
+        "vault@s1",
+        None,
+        &mut std::fs::File::create(&stream).unwrap(),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&stream).unwrap();
+    assert!(bytes.windows(marker.len()).any(|w| w == marker));
+    src.unload_key("vault").unwrap();
+    assert!(src.send("vault@s1", None, &mut Vec::new()).is_err());
+
+    // ...and is received as an unencrypted dataset.
+    dst.receive("copy@s1", &stream).unwrap();
+    assert_eq!(dst.property("copy", "encryption").unwrap(), "off");
+    let copy = dst.open_objset_readonly("copy").unwrap();
+    assert_eq!(copy.read_vec(obj, 0, data.len()).unwrap(), data);
 }

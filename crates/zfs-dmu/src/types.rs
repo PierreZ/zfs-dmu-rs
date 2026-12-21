@@ -41,10 +41,39 @@ impl ObjectType {
     pub const MASTER_NODE: Self = Self(sys::DMU_OT_MASTER_NODE);
     /// The type of the root ZAP that [`crate::Pool::create_objset`] creates.
     pub const ROOT_ZAP: Self = Self::ZAP_METADATA;
+    /// Like [`ObjectType::UINT8_DATA`], encrypted in an encrypted objset.
+    pub const UINT8_ENC_DATA: Self = Self(sys::DMU_OTN_UINT8_ENC_DATA);
+    /// Like [`ObjectType::UINT8_METADATA`], encrypted in an encrypted objset.
+    pub const UINT8_ENC_METADATA: Self = Self(sys::DMU_OTN_UINT8_ENC_METADATA);
+    /// Like [`ObjectType::UINT64_DATA`], encrypted in an encrypted objset.
+    pub const UINT64_ENC_DATA: Self = Self(sys::DMU_OTN_UINT64_ENC_DATA);
+    /// Like [`ObjectType::UINT64_METADATA`], encrypted in an encrypted objset.
+    pub const UINT64_ENC_METADATA: Self = Self(sys::DMU_OTN_UINT64_ENC_METADATA);
+    /// Like [`ObjectType::ZAP_DATA`], encrypted in an encrypted objset.
+    pub const ZAP_ENC_DATA: Self = Self(sys::DMU_OTN_ZAP_ENC_DATA);
+    /// Like [`ObjectType::ZAP_METADATA`], encrypted in an encrypted objset.
+    pub const ZAP_ENC_METADATA: Self = Self(sys::DMU_OTN_ZAP_ENC_METADATA);
+    /// Type of the root ZAP of an encrypted objset.
+    pub const ENC_ROOT_ZAP: Self = Self::ZAP_ENC_METADATA;
 
     /// Is this one of the "new style" self-describing types?
     pub fn is_new_style(self) -> bool {
         self.0 & sys::DMU_OT_NEWTYPE != 0
+    }
+
+    /// Are blocks of this type encrypted in an encrypted objset
+    /// (`DMU_OT_IS_ENCRYPTED`)? Blocks of other types, like
+    /// [`ObjectType::UINT8_DATA`], are only authenticated: they are stored
+    /// in plaintext, with a MAC.
+    pub fn is_encrypted(self) -> bool {
+        if self.is_new_style() {
+            self.0 & sys::DMU_OT_ENCRYPTED != 0
+        } else if self.0 < sys::DMU_OT_NUMTYPES {
+            // SAFETY: a constant table, indexed within bounds.
+            unsafe { (*std::ptr::addr_of!(sys::dmu_ot))[self.0 as usize].ot_encrypt != 0 }
+        } else {
+            false
+        }
     }
 
     /// Is this a ZAP object (either legacy or new style)?
@@ -114,6 +143,12 @@ impl fmt::Debug for ObjectType {
             Self::PLAIN_FILE_CONTENTS => "PLAIN_FILE_CONTENTS",
             Self::DIRECTORY_CONTENTS => "DIRECTORY_CONTENTS",
             Self::MASTER_NODE => "MASTER_NODE",
+            Self::UINT8_ENC_DATA => "UINT8_ENC_DATA",
+            Self::UINT8_ENC_METADATA => "UINT8_ENC_METADATA",
+            Self::UINT64_ENC_DATA => "UINT64_ENC_DATA",
+            Self::UINT64_ENC_METADATA => "UINT64_ENC_METADATA",
+            Self::ZAP_ENC_DATA => "ZAP_ENC_DATA",
+            Self::ZAP_ENC_METADATA => "ZAP_ENC_METADATA",
             Self(0x0a) => "DNODE",
             Self(0x0b) => "OBJSET",
             Self(0x0e) => "DSL_DATASET",
