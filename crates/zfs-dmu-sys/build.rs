@@ -62,7 +62,8 @@ fn main() {
         .allowlist_var("ZFS_IMPORT_.*")
         // DSL: destroying datasets.
         .allowlist_function("dsl_destroy_(head|snapshot)")
-        .allowlist_function("dsl_dataset_(clone|promote)")
+        .allowlist_function("dsl_dataset_(clone|promote|hold|rele|long_held|rollback|rename_snapshot)|dsl_dir_rename")
+        .allowlist_var("DS_FIND_.*")
         // Dataset accessors. dsl_dataset_t stays opaque: its layout depends
         // on ZFS_DEBUG (dmu_buf_user_t), which libzpool may be built with
         // or without, so never read its fields from Rust.
