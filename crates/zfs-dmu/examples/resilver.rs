@@ -11,6 +11,8 @@
 //!    detached automatically.
 //! 4. The pool grows by a second top-level vdev, a new mirror: new writes
 //!    favour the emptier vdev, old data stays where it is.
+//! 5. The pool is split: one side of each mirror leaves and becomes a new
+//!    pool with the same data, instantly.
 //!
 //! ```text
 //! zfs-dmu-resilver
@@ -172,10 +174,25 @@ fn main() -> Result<()> {
         pool.detach(&a).unwrap_err()
     );
 
+    println!("\n5. zpool split: the last disk of each mirror becomes a new pool");
+    let copy = pool.split("resilver-copy")?;
+    status(&pool, "resilver:")?;
+    status(&copy, "resilver-copy (a new GUID, same blocks):")?;
+    {
+        let os2 = copy.open_objset("data")?;
+        for (obj, data) in &objects {
+            assert_eq!(&os2.read_vec(*obj, 0, data.len())?, data);
+        }
+    }
+    copy.destroy()?;
+
     for (obj, data) in &objects {
         assert_eq!(&os.read_vec(*obj, 0, data.len())?, data);
     }
-    println!("\nall {} objects read back intact", objects.len());
+    println!(
+        "\nall {} objects read back intact, from both pools",
+        objects.len()
+    );
     drop(os);
     pool.destroy()
 }

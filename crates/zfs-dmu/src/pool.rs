@@ -228,6 +228,14 @@ impl Pool {
         self.with_spa(|spa| unsafe { sys::txg_wait_synced(sys::spa_get_dsl(spa), 0) })
     }
 
+    /// A `Pool` for a pool libzpool has just imported under `name`.
+    pub(crate) fn imported(name: CString) -> Pool {
+        Pool {
+            name,
+            exported: false,
+        }
+    }
+
     pub(crate) fn with_spa<T>(&self, f: impl FnOnce(*mut sys::spa_t) -> T) -> T {
         let tag = self as *const Self as *const c_void;
         let mut spa = ptr::null_mut();
@@ -487,7 +495,7 @@ unsafe extern "C" fn pool_active(
     f(handle, name, guid, isactive)
 }
 
-fn no_cachefile_props() -> NvList {
+pub(crate) fn no_cachefile_props() -> NvList {
     let props = NvList::new();
     props.add_str_ptr(
         unsafe { sys::zpool_prop_to_name(sys::ZPOOL_PROP_CACHEFILE) },
@@ -523,7 +531,7 @@ pub(crate) fn check_snapshot_name(op: &'static str, name: &str) -> Result<CStrin
     namecheck(op, "snapshot", sys::snapshot_namecheck, name)
 }
 
-fn pool_name(op: &'static str, name: &str) -> Result<CString> {
+pub(crate) fn pool_name(op: &'static str, name: &str) -> Result<CString> {
     namecheck(op, "pool", sys::pool_namecheck, name)
 }
 
@@ -615,7 +623,7 @@ impl NvList {
     fn add_str_ptr(&self, key: *const c_char, val: &CStr) {
         unsafe { sys::fnvlist_add_string(self.0, key, val.as_ptr()) }
     }
-    fn add_u64(&self, key: &[u8], val: u64) {
+    pub(crate) fn add_u64(&self, key: &[u8], val: u64) {
         unsafe { sys::fnvlist_add_uint64(self.0, cstr_ptr(key), val) }
     }
     pub(crate) fn add_nvlist_array(&self, key: &[u8], vals: &[NvList]) {

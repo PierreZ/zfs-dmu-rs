@@ -2446,3 +2446,66 @@ fn attach_offline_replace_detach_add() {
     assert_eq!(pool.vdev_tree().unwrap().leaves().len(), 2);
     pool.destroy().unwrap();
 }
+
+#[test]
+fn split_a_mirror_into_a_new_pool() {
+    let dir = tempfile::tempdir().unwrap();
+    let vdev = |n: &str| Pool::create_file_vdev(dir.path().join(n), VDEV_SIZE).unwrap();
+    let (a, b, c, d) = (vdev("a"), vdev("b"), vdev("c"), vdev("d"));
+    let pool = Pool::create_with_layout("split-src", &[&a, &b], zfs_dmu::Layout::Mirror).unwrap();
+    pool.add_vdevs(&[&c, &d], zfs_dmu::Layout::Mirror).unwrap();
+    pool.create_objset("os").unwrap();
+    let data = noise(2 << 20, 21);
+    let obj = {
+        let os = pool.open_objset("os").unwrap();
+        new_object_with(&os, &data, 131072)
+    };
+    // Name clash and bad names are refused.
+    assert_eq!(pool.split("split-src").unwrap_err().errno(), 17);
+    assert!(pool.split("bad/name").is_err());
+
+    let copy = pool.split("split-copy").unwrap();
+    assert_ne!(copy.guid(), pool.guid());
+    let leaf_names = |p: &Pool| {
+        let mut v: Vec<String> = p
+            .vdev_tree()
+            .unwrap()
+            .leaves()
+            .iter()
+            .map(|l| {
+                l.path
+                    .clone()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(leaf_names(&pool), ["a", "c"]);
+    assert_eq!(leaf_names(&copy), ["b", "d"]);
+    // No mirror left: a second split is refused.
+    assert_eq!(pool.split("split-again").unwrap_err().errno(), 22);
+
+    // Same data, independent from now on.
+    {
+        let os = pool.open_objset("os").unwrap();
+        overwrite(&os, obj, 0, b"changed in the source");
+        let os2 = copy.open_objset("os").unwrap();
+        assert_eq!(os2.read_vec(obj, 0, data.len()).unwrap(), data);
+    }
+    copy.export().unwrap();
+    let copy = Pool::import("split-copy", &[dir.path()]).unwrap();
+    assert_eq!(
+        copy.open_objset("os")
+            .unwrap()
+            .read_vec(obj, 0, 16)
+            .unwrap(),
+        data[..16]
+    );
+    copy.destroy().unwrap();
+    pool.destroy().unwrap();
+}
