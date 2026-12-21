@@ -7,6 +7,7 @@ use zfs_dmu::{ObjectType, Objset, Pool, OBJECT_END, ROOT_ZAP};
 
 use crate::error::{is_damage, is_rot};
 use crate::frame::{count_records, encode, Scanner, Step};
+use crate::sums::{self, BlockSums};
 use crate::{ChunkId, Error, Result, HEADER_LEN};
 
 /// Largest append, records and headers included (16 MiB).
@@ -721,6 +722,32 @@ impl<'pool> ChunkStore<'pool> {
             }
         }
         Ok(damage)
+    }
+
+    /// The checksums that ZFS keeps for the blocks of a chunk, to compare it
+    /// with its copy in another store without reading either:
+    /// [`BlockSums::diff`]. Waits for a transaction group, and appends to
+    /// this chunk wait meanwhile.
+    ///
+    /// Copies have the same checksums if they have the same bytes, block
+    /// size, dataset properties (checksum, compression) and pool sector
+    /// size. This finds copies that *diverged*. It does not find rot, which
+    /// leaves the checksum as it was: that is what makes it detectable, by
+    /// [`Pool::scrub`] or [`ChunkStore::verify`].
+    ///
+    /// Not for encrypted stores: there, two copies never look the same.
+    pub fn block_sums(&self, id: ChunkId) -> Result<BlockSums> {
+        if self.os.is_encrypted() {
+            return Err(Error::Invalid("the store is encrypted"));
+        }
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let _writer = lock(&chunk.writer);
+        let len = chunk.len.load(Ordering::Acquire);
+        if !self.os.is_readonly() {
+            self.os.sync();
+        }
+        sums::collect(&self.os, id, chunk.object, len, self.block_size())
     }
 
     /// Write back damaged records, from a good copy of the chunk.

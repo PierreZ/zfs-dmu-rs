@@ -264,16 +264,22 @@ impl<'pool> Objset<'pool> {
     /// pre-order: a parent before its children (`traverse_dataset`).
     ///
     /// The traversal reads the on-disk state, so [`Objset::sync`] first to
-    /// include recent changes. On a live objset that keeps being modified,
-    /// blocks can be freed under the traversal (reported as an error);
-    /// traverse a snapshot for a stable view.
+    /// include recent changes. Unless this is a snapshot, the traversal waits
+    /// for the transaction group being synced, and no other one syncs until
+    /// it ends: use a snapshot for a long traversal of a busy pool.
     ///
     /// `f` runs on the calling thread but inside libzpool: it must not start
-    /// transactions or wait for syncs.
+    /// transactions or wait for syncs. For the same reason as
+    /// [`Objset::sync`], do not call this with a transaction open.
     pub fn traverse<F>(&self, since_txg: u64, mut f: F) -> Result<()>
     where
         F: FnMut(&BlockPointer) -> Visit,
     {
+        let _still = if self.is_snapshot() {
+            None
+        } else {
+            Some(StillPool::new(self)?)
+        };
         let mut state = TraverseState {
             f: &mut f,
             stopped: false,
@@ -720,4 +726,35 @@ pub(crate) fn zap_key(op: &'static str, name: &str) -> Result<CString> {
         return Err(Error::invalid(op, "ZAP keys are limited to 255 bytes"));
     }
     CString::new(name).map_err(|_| Error::invalid(op, "ZAP key contains a NUL byte"))
+}
+
+/// While this lives, nothing changes on the disk: it holds a transaction
+/// group open, and every earlier one is synced.
+///
+/// Block pointers on their way to the disk are visible before the blocks
+/// they point to are written (`dmu_objset_write_ready` for the root).
+/// Reading one of these blocks puts it in the ARC too early, and libzpool
+/// aborts when the write completes (`arc_write_done`).
+struct StillPool(*mut sys::dmu_tx_t);
+
+impl StillPool {
+    fn new(os: &Objset<'_>) -> Result<StillPool> {
+        unsafe {
+            let tx = sys::dmu_tx_create(os.raw());
+            let rc = sys::dmu_tx_assign(tx, sys::DMU_TX_WAIT);
+            if rc != 0 {
+                sys::dmu_tx_abort(tx);
+                return Err(Error::from_errno("dmu_tx_assign", rc));
+            }
+            let txg = sys::dmu_tx_get_txg(tx);
+            sys::txg_wait_synced(sys::dmu_objset_pool(os.raw()), txg - 1);
+            Ok(StillPool(tx))
+        }
+    }
+}
+
+impl Drop for StillPool {
+    fn drop(&mut self) {
+        unsafe { sys::dmu_tx_commit(self.0) }
+    }
 }

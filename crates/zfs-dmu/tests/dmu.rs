@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use zfs_dmu::{ObjectType, Pool, OBJECT_END, ROOT_ZAP};
+use zfs_dmu::{ObjectType, Pool, Visit, OBJECT_END, ROOT_ZAP};
 
 const VDEV_SIZE: u64 = 256 << 20;
 
@@ -3579,4 +3579,58 @@ fn indirect_records_are_replayed() {
         assert!(os.read_vec(2, 11 * 65536, 65536).unwrap() == [9; 65536]);
     }
     pool.destroy().unwrap();
+}
+
+#[test]
+fn traversal_skips_children_of_holes() {
+    let (_dir, pool) = fresh_pool("skip-holes");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    // A few blocks far apart: the indirect blocks above are mostly holes.
+    let obj = new_object_with(&os, &[1; 4096], 4096);
+    let mut tx = os.tx();
+    tx.hold_write(obj, 1 << 30, 4096);
+    let mut tx = tx.assign().unwrap();
+    tx.write(obj, 1 << 30, &[2; 4096]).unwrap();
+    tx.commit_sync();
+    let mut holes = 0;
+    os.traverse(0, |bp| {
+        holes += bp.hole as u32;
+        if bp.hole {
+            Visit::SkipChildren
+        } else {
+            Visit::Continue
+        }
+    })
+    .unwrap();
+    assert!(holes > 0);
+}
+
+/// Reading a block that is still being written makes libzpool abort.
+#[test]
+fn traversal_of_a_busy_objset() {
+    let (_dir, pool) = fresh_pool("traverse-busy");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for t in 0..3 {
+            let (os, stop) = (&os, &stop);
+            s.spawn(move || {
+                let mut i = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    i += 1;
+                    let obj = new_object_with(os, &noise(200_000, t * 1_000_000 + i), 16384);
+                    os.free_long_range(obj, 0, OBJECT_END).unwrap();
+                    let mut tx = os.tx();
+                    tx.hold_free(obj, 0, OBJECT_END);
+                    tx.assign().unwrap().free_object(obj).unwrap();
+                }
+            });
+        }
+        for _ in 0..200 {
+            os.traverse(0, |_| Visit::Continue).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
 }

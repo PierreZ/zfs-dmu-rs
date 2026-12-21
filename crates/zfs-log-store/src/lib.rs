@@ -43,10 +43,12 @@
 mod error;
 mod frame;
 mod store;
+mod sums;
 
 pub use error::{Error, Result};
 pub use frame::HEADER_LEN;
 pub use store::{ChunkInfo, ChunkStore, Options, Records, Recovery, MAX_APPEND, MAX_CREATE};
+pub use sums::BlockSums;
 
 /// Identifies a chunk. Ids are allocated in increasing order and never
 /// reused, even after the chunk is deleted.

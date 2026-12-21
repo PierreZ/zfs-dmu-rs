@@ -915,3 +915,92 @@ fn chosen_ids() {
     );
     assert!(store.read_raw(ids[0], 0..17).is_err());
 }
+
+#[test]
+#[allow(clippy::single_range_in_vec_init)]
+fn copies_are_compared_by_their_checksums() {
+    let (_da, pool_a) = fresh_pool("sums-a");
+    let (_db, pool_b) = fresh_pool("sums-b");
+    let a = ChunkStore::create(&pool_a, "s", small()).unwrap();
+    let b = ChunkStore::create(&pool_b, "s", small()).unwrap();
+    let ids = [a.create_chunks(3).unwrap(), b.create_chunks(3).unwrap()];
+    assert_eq!(ids[0], ids[1]);
+    let (c, other) = (ids[0][0], ids[0][1]);
+    let mut rng = Rng::new(11);
+    // Noise, then what compresses down to an embedded block.
+    let mut records: Vec<_> = (0..20).map(|_| rng.bytes(9_000)).collect();
+    records.push(vec![7; 100_000]);
+    records.push(rng.bytes(9_000));
+    // The same appends, but not in the same transaction groups.
+    for (i, r) in records.iter().enumerate() {
+        a.append(c, r).unwrap();
+        a.append(other, b"in between").unwrap();
+        if i % 5 == 0 {
+            a.objset().sync();
+        }
+        b.append(c, r).unwrap();
+    }
+    let sums = a.block_sums(c).unwrap();
+    let len = a.info(c).unwrap().len;
+    assert_eq!(sums.chunk_len(), len);
+    assert_eq!(sums.blocks() as u64, len.div_ceil(16 << 10));
+    assert_eq!(sums.diff(&b.block_sums(c).unwrap()).unwrap(), []);
+
+    // A copy that is behind differs from where it stops.
+    let at = a.append(c, &rng.bytes(40_000)).unwrap();
+    let block = |o: u64| o - o % (16 << 10);
+    let end = a.info(c).unwrap().len;
+    let newer = a.block_sums(c).unwrap();
+    let behind = b.block_sums(c).unwrap();
+    assert_eq!(newer.diff(&behind).unwrap(), [block(at)..end]);
+    assert_eq!(behind.diff(&newer).unwrap(), [block(at)..end]);
+
+    // One byte is enough.
+    let object = b.info(c).unwrap().object;
+    raw_write(b.objset(), object, 50_000, &[0]);
+    let diff = sums.diff(&b.block_sums(c).unwrap()).unwrap();
+    assert_eq!(diff, [block(50_000)..block(50_000) + (16 << 10)]);
+
+    // Rot is not a difference: the checksum is still that of the good data.
+    let object = a.info(c).unwrap().object;
+    let dva = locate(a.objset(), object, 0);
+    let vdev = std::fs::OpenOptions::new()
+        .write(true)
+        .open(_da.path().join("vdev0"))
+        .unwrap();
+    vdev.write_all_at(&[0xde; 512], dva).unwrap();
+    assert_eq!(newer.diff(&a.block_sums(c).unwrap()).unwrap(), []);
+
+    assert_eq!(a.block_sums(ids[0][2]).unwrap().blocks(), 0);
+    assert!(sums.diff(&a.block_sums(other).unwrap()).is_err());
+}
+
+/// Deletions free blocks under the traversal.
+#[test]
+fn block_sums_while_other_chunks_come_and_go() {
+    let (_dir, pool) = fresh_pool("sums-busy");
+    let store = ChunkStore::create(&pool, "s", small()).unwrap();
+    let c = store.create_chunk().unwrap();
+    for i in 0..20 {
+        store.append(c, &Rng::new(i).bytes(20_000)).unwrap();
+    }
+    let want = store.block_sums(c).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for t in 0..3 {
+            let (store, stop) = (&store, &stop);
+            s.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let d = store.create_chunk().unwrap();
+                    store.append(d, &Rng::new(t).bytes(200_000)).unwrap();
+                    store.sync(d).unwrap();
+                    store.delete(d).unwrap();
+                }
+            });
+        }
+        for _ in 0..60 {
+            assert_eq!(store.block_sums(c).unwrap(), want);
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+}
