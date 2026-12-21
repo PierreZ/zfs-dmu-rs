@@ -1761,7 +1761,7 @@ fn random_api_misuse_never_aborts() {
                 });
                 eprintln!("op on {o} off {off} len {flen} info {info:?}");
             }
-            let r = match rng.below(16) {
+            let r = match rng.below(20) {
                 0 => tx
                     .create_object_with(
                         types[rng.below(types.len() as u64) as usize],
@@ -1806,6 +1806,13 @@ fn random_api_misuse_never_aborts() {
                 }
                 14 => tx.sa_update(o, sa[rng.below(4) as usize], &sa_value(&mut rng)),
                 15 => tx.sa_remove(o, sa[rng.below(4) as usize]),
+                16 => tx.set_block_size(
+                    o,
+                    [512, 4096, 131072, 1 << 20, 3000, 0, 32 << 20][rng.below(7) as usize],
+                    [0, 9, 12, 14, 17, 18][rng.below(6) as usize],
+                ),
+                17 => tx.set_checksum(o, zfs_dmu::Checksum(rng.below(18) as u8)),
+                18 => tx.set_compression(o, zfs_dmu::Compression(rng.below(20) as u8)),
                 _ => tx.zap_update_u64(o, &pick_name(&mut rng), 4),
             };
             ops += 1;
@@ -2869,4 +2876,125 @@ fn block_cloning_against_model() {
     p.sync();
     p.sync();
     assert_eq!(p.clone_stats().used, 0, "seed {seed}: BRT entries leaked");
+}
+
+/// Level-0 block pointers of `obj`, as of the last synced txg.
+fn data_bps(os: &zfs_dmu::Objset, obj: u64) -> Vec<zfs_dmu::BlockPointer> {
+    let mut out = Vec::new();
+    os.traverse(0, |bp| {
+        if bp.bookmark.object == obj && bp.bookmark.level == 0 && !bp.hole {
+            out.push(bp.clone());
+        }
+        zfs_dmu::Visit::Continue
+    })
+    .unwrap();
+    out
+}
+
+#[test]
+fn per_object_block_size_checksum_and_compression() {
+    use zfs_dmu::{Checksum, Compression};
+    let (_dir, pool) = fresh_pool("objprops");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+
+    // Grow a single 512-byte block to 128 KiB, like a growing small file.
+    let small = new_object_with(&os, b"tiny", 512);
+    {
+        let mut b = os.tx();
+        b.hold_write(small, 0, 1);
+        let mut tx = b.assign().unwrap();
+        tx.set_block_size(small, 131072, 0).unwrap();
+        tx.commit_sync();
+    }
+    assert_eq!(os.object_info(small).unwrap().data_block_size, 131072);
+    assert_eq!(os.read_vec(small, 0, 4).unwrap(), b"tiny");
+    // Now two blocks: the size is fixed for good.
+    overwrite(&os, small, 200_000, b"x");
+    let set = |obj: u64, bs: u32, ibs: u8| {
+        let mut b = os.tx();
+        b.hold_write(obj, 0, 1);
+        let mut tx = b.assign()?;
+        tx.set_block_size(obj, bs, ibs)
+    };
+    assert_eq!(set(small, 4096, 0).unwrap_err().errno(), 95);
+    // Indirect block size, while there are no indirect blocks.
+    let fresh = new_object_with(&os, b"", 4096);
+    set(fresh, 4096, 12).unwrap();
+    pool.sync();
+    assert_eq!(os.object_info(fresh).unwrap().metadata_block_size, 4096);
+    // Refusals before libzpool sees them.
+    for (bs, ibs) in [(3000, 0), (64 << 20, 0), (4096, 9), (4096, 18)] {
+        assert_eq!(set(fresh, bs, ibs).unwrap_err().errno(), 22, "{bs} {ibs}");
+    }
+    assert_eq!(set(ROOT_ZAP, 4096, 0).unwrap_err().errno(), 22);
+    {
+        let mut b = os.tx();
+        b.hold_write(fresh, 4096, 1);
+        let mut tx = b.assign().unwrap();
+        assert_eq!(tx.set_block_size(fresh, 8192, 0).unwrap_err().errno(), 22);
+        assert_eq!(
+            tx.set_checksum(small, Checksum::SHA256)
+                .unwrap_err()
+                .errno(),
+            22
+        );
+    }
+
+    // Checksum and compression, recorded in every block pointer written
+    // afterwards.
+    let text: Vec<u8> = b"all work and no play makes jack a dull boy. "
+        .iter()
+        .cycle()
+        .take(1 << 20)
+        .copied()
+        .collect();
+    let obj = new_object_with(&os, b"", 131072);
+    {
+        let mut b = os.tx();
+        b.hold_bonus(obj);
+        let mut tx = b.assign().unwrap();
+        tx.set_checksum(obj, Checksum::SHA256).unwrap();
+        tx.set_compression(obj, Compression::from_name("gzip-9").unwrap())
+            .unwrap();
+        for bad in ["sha512", "blake3", "label", "zilog"] {
+            let c = Checksum::from_name(bad).unwrap();
+            assert_eq!(tx.set_checksum(obj, c).unwrap_err().errno(), 22, "{bad}");
+        }
+        for bad in ["lz4", "zstd", "empty"] {
+            let c = Compression::from_name(bad).unwrap();
+            assert_eq!(tx.set_compression(obj, c).unwrap_err().errno(), 22, "{bad}");
+        }
+        assert_eq!(
+            tx.set_compression(obj, Compression(200))
+                .unwrap_err()
+                .errno(),
+            22
+        );
+    }
+    overwrite(&os, obj, 0, &text);
+    pool.sync();
+    let bps = data_bps(&os, obj);
+    assert_eq!(bps.len(), 8);
+    for bp in &bps {
+        assert_eq!(bp.checksum.name(), "sha256");
+        assert_eq!(bp.compression.name(), "gzip-9");
+        assert!(bp.psize < bp.lsize);
+    }
+    assert_eq!(os.read_vec(obj, 0, text.len()).unwrap(), text);
+    // Back to the objset's defaults (fletcher4, lz4) for new writes.
+    {
+        let mut b = os.tx();
+        b.hold_write(obj, 0, 131072);
+        let mut tx = b.assign().unwrap();
+        tx.set_checksum(obj, Checksum::INHERIT).unwrap();
+        tx.set_compression(obj, Compression::INHERIT).unwrap();
+        tx.write(obj, 0, &text[..131072]).unwrap();
+        tx.commit_sync();
+    }
+    let bps = data_bps(&os, obj);
+    assert_eq!(bps[0].checksum.name(), "fletcher4");
+    assert_eq!(bps[0].compression.name(), "lz4");
+    assert_eq!(bps[1].checksum.name(), "sha256");
+    assert_eq!(Checksum::from_name("nope"), None);
 }

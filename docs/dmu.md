@@ -235,10 +235,30 @@ after freeing the 8 GiB block                levels=3 blocks=4   max_offset=8589
 more than one block. Choose it for the access pattern: large for streaming,
 small for random updates of small records. A partial write of a block is a
 read-modify-write of that whole block. The ZPL starts each file with a small
-block and grows it while the file has a single block, up to `recordsize`.
-The DMU does not do that by itself. In this crate the default is 128 KiB,
-with `create_object_with` to choose another size. With compression on (the
-default, lz4), the unused tail of a block costs almost nothing on disk.
+block and grows it while the file has a single block, up to `recordsize`,
+with `dmu_object_set_blocksize` (`Tx::set_block_size`). That call returns
+`ENOTSUP` once the object has a second block. In this crate the default is
+128 KiB, with `create_object_with` to choose another size. With compression
+on (the default, lz4), the unused tail of a block costs almost nothing on
+disk.
+
+**Per-object layout.** *Example:
+[`layout`](../crates/zfs-dmu/examples/layout.rs), test
+`per_object_block_size_checksum_and_compression`.* In the example, 256
+scattered 4 KiB page writes put 1.4 MiB on disk with 4 KiB blocks and
+27 MiB with 128 KiB blocks. The indirect block size can also be chosen
+(`Tx::set_block_size`'s `indirect_shift`, 4 KiB to 128 KiB) while the object
+has no indirect blocks. For a sparse object, 4 KiB indirects mean more
+levels but a fraction of the bytes to cache. The 128 KiB indirects of a
+mostly-empty tree compress to almost nothing on disk, but are cached whole.
+Finally, `dn_checksum` and `dn_compress` override the objset's properties for
+the object's future writes (`Tx::set_checksum`, `Tx::set_compression`);
+`dmu_write_policy` picks them up when each block is written. Only the
+algorithms that existed before feature flags are accepted there:
+`fletcher2/4`, `sha256`, `lzjb`, `gzip-N` and `zle`, not `lz4`, `zstd`,
+`sha512`, `skein`, `edonr` or `blake3`. libzpool ASSERTs on the others,
+because a send stream carries each object's algorithms. The Rust API
+refuses them with `EINVAL`.
 
 **Object types** do not change how the DMU stores bytes. They tell ZFS:
 
@@ -1114,6 +1134,8 @@ Limits:
 | `dmu_offset_next` | `Objset::next_data`, `next_hole` | `SEEK_DATA` / `SEEK_HOLE`; no dirty data |
 | `traverse_dataset` | `Objset::traverse(since_txg, f)` → `BlockPointer`, `Visit` | Reports holes and level -3 dnode visits |
 | `dsl_dataset_clone` / `dsl_dataset_promote` | `Pool::clone_snapshot` / `Pool::promote` | |
+| `dmu_object_set_blocksize` | `Tx::set_block_size(obj, size, indirect_shift)` | Write hold at offset 0; `ENOTSUP` past one block |
+| `dmu_object_set_checksum` / `dmu_object_set_compress` | `Tx::set_checksum`, `Tx::set_compression` | Pre-feature-flag algorithms only |
 | `dmu_tx_hold_clone_by_dnode`, `dmu_read_l0_bps` + `dmu_brt_clone` | `TxBuilder::hold_clone`, `Tx::clone_range` | Same block size, aligned, source synced (`EAGAIN`) |
 | `brt_get_used` / `brt_get_saved` / `brt_get_ratio` | `Pool::clone_stats` | `zpool get bcloneused,bclonesaved,bcloneratio` |
 | `dsl_dataset_rollback` | `Pool::rollback` | Latest snapshot only; dataset must be closed |

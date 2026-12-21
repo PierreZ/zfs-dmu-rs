@@ -62,6 +62,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`throttle`](crates/zfs-dmu/examples/throttle.rs) | The write throttle: `dmu_tx_assign` waits and txg sizes under three `zfs_dirty_data_max` settings |
 | [`checkpoint`](crates/zfs-dmu/examples/checkpoint.rs) | Pool checkpoints: space held after frees, refused vdev changes, `import --rewind-to-checkpoint`, discard |
 | [`reflink`](crates/zfs-dmu/examples/reflink.rs) | Block cloning (`cp --reflink`) through the BRT: free copies, partial restores from a snapshot, the rules |
+| [`layout`](crates/zfs-dmu/examples/layout.rs) | Per-object block size, indirect block size, checksum and compression, and what each choice costs |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen

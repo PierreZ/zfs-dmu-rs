@@ -110,7 +110,7 @@ pub use runtime::init;
 pub use sa::{SaAttr, SaAttrDef, SaByteswap, SA_MASTER_KEY, SA_MAX_ATTR_LEN, SA_MAX_TOTAL_LEN};
 pub use tx::{
     max_bonus_len, Tx, TxBuilder, DEFAULT_BLOCK_SIZE, MAX_ACCESS, MAX_ASSIGN_WAITS, MAX_BONUS_LEN,
-    MAX_DNODE_SIZE, MAX_OBJECT, OBJECT_END,
+    MAX_DNODE_SIZE, MAX_INDIRECT_SHIFT, MAX_OBJECT, MIN_INDIRECT_SHIFT, OBJECT_END,
 };
 pub use types::{ObjectInfo, ObjectType};
 pub use zap::{ZapEntries, ZapEntry, ZapValueInfo};

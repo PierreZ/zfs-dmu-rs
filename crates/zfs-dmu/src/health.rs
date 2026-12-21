@@ -43,6 +43,12 @@ pub struct VdevStatus {
     pub checksum_errors: u64,
     /// Bytes rewritten on this vdev to repair it.
     pub self_healed_bytes: u64,
+    /// Bytes read from this vdev since the pool was imported
+    /// (`vs_bytes[ZIO_TYPE_READ]`).
+    pub bytes_read: u64,
+    /// Bytes written to this vdev since the pool was imported
+    /// (`vs_bytes[ZIO_TYPE_WRITE]`).
+    pub bytes_written: u64,
     /// Child vdevs (the leaves of a mirror, the top-level vdevs of the root).
     pub children: Vec<VdevStatus>,
 }
@@ -129,6 +135,8 @@ unsafe fn vdev_status(nv: *mut sys::nvlist_t) -> VdevStatus {
         write_errors: 0,
         checksum_errors: 0,
         self_healed_bytes: 0,
+        bytes_read: 0,
+        bytes_written: 0,
         children: Vec::new(),
     };
     let mut arr: *mut u64 = ptr::null_mut();
@@ -143,6 +151,9 @@ unsafe fn vdev_status(nv: *mut sys::nvlist_t) -> VdevStatus {
         st.write_errors = vs.vs_write_errors;
         st.checksum_errors = vs.vs_checksum_errors;
         st.self_healed_bytes = vs.vs_self_healed;
+        // enum zio_type: ZIO_TYPE_NULL, ZIO_TYPE_READ, ZIO_TYPE_WRITE, ...
+        st.bytes_read = vs.vs_bytes[1];
+        st.bytes_written = vs.vs_bytes[2];
     }
     let mut kids: *mut *mut sys::nvlist_t = ptr::null_mut();
     let mut nk: sys::uint_t = 0;
