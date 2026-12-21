@@ -1,0 +1,675 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use zfs_dmu::{ObjectType, Objset, Pool, OBJECT_END, ROOT_ZAP};
+
+use crate::frame::{encode, Scanner, HEADER_LEN};
+use crate::{ChunkId, Error, Result};
+
+/// Largest append, records and headers included (16 MiB).
+pub const MAX_APPEND: usize = 16 << 20;
+
+/// Most chunks [`ChunkStore::create_chunks`] creates at once.
+pub const MAX_CREATE: usize = 1024;
+
+// Entries of the objset's root ZAP.
+const KEY_FORMAT: &str = "log-store-format";
+const KEY_CHUNKS: &str = "chunks";
+const KEY_TRASH: &str = "trash";
+const KEY_NEXT_ID: &str = "next-chunk";
+const KEY_CAPACITY: &str = "chunk-capacity";
+const KEY_BLOCK_SIZE: &str = "block-size";
+
+const FORMAT: u64 = 1;
+
+/// Parameters of a store, fixed when it is created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Largest size of a chunk in bytes, record headers included. An append
+    /// that would go past it fails with [`Error::ChunkFull`].
+    pub chunk_capacity: u64,
+    /// Block size of the chunk objects: a power of two, from 4 KiB to 1 MiB.
+    pub block_size: u32,
+}
+
+impl Default for Options {
+    /// 64 MiB chunks of 128 KiB blocks.
+    fn default() -> Self {
+        Options {
+            chunk_capacity: 64 << 20,
+            block_size: 128 << 10,
+        }
+    }
+}
+
+/// The state of a chunk, see [`ChunkStore::info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkInfo {
+    /// The chunk.
+    pub id: ChunkId,
+    /// Length in bytes, record headers included: where the next record goes.
+    pub len: u64,
+    /// The chunk is known to be durable up to this offset. This only follows
+    /// [`ChunkStore::sync`] and [`ChunkStore::seal`]: transaction groups
+    /// syncing in the background may have made more of it durable.
+    pub durable_len: u64,
+    /// Number of records.
+    pub records: u64,
+    /// Is the chunk sealed?
+    pub sealed: bool,
+    /// The DMU object that holds the chunk, for `zdb` and friends.
+    pub object: u64,
+}
+
+/// What [`ChunkStore::open`] had to do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Intent log records replayed by the DMU.
+    pub replayed_log_records: u64,
+    /// Chunks that had records past their checkpointed length.
+    pub recovered_chunks: u64,
+    /// Records found past the checkpointed lengths.
+    pub recovered_records: u64,
+    /// Bytes of those records, headers included.
+    pub recovered_bytes: u64,
+    /// Chunks where an incomplete append was found after the last valid
+    /// record, and erased.
+    pub torn_chunks: u64,
+    /// Deletions that were interrupted, and are now complete.
+    pub finished_deletes: u64,
+}
+
+/// The bonus buffer of a chunk object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Meta {
+    id: ChunkId,
+    len: u64,
+    records: u64,
+    sealed: bool,
+}
+
+const META_LEN: usize = 32;
+
+impl Meta {
+    fn encode(&self) -> [u8; META_LEN] {
+        let mut b = [0; META_LEN];
+        for (dst, v) in
+            b.chunks_exact_mut(8)
+                .zip([self.id.0, self.len, self.records, self.sealed as u64])
+        {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    fn decode(b: &[u8]) -> Option<Meta> {
+        if b.len() != META_LEN {
+            return None;
+        }
+        let word = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        Some(Meta {
+            id: ChunkId(word(0)),
+            len: word(1),
+            records: word(2),
+            sealed: word(3) != 0,
+        })
+    }
+}
+
+struct Chunk {
+    id: ChunkId,
+    object: u64,
+    /// Serializes appends and seals.
+    writer: Mutex<()>,
+    // Written with `writer` held, read by anyone.
+    len: AtomicU64,
+    records: AtomicU64,
+    sealed: AtomicBool,
+    durable: AtomicU64,
+    /// Held shared by every operation on the object, exclusively by its
+    /// deletion, which sets it to true.
+    deleted: RwLock<bool>,
+}
+
+impl Chunk {
+    fn new(object: u64, m: Meta) -> Arc<Chunk> {
+        Arc::new(Chunk {
+            id: m.id,
+            object,
+            writer: Mutex::new(()),
+            len: AtomicU64::new(m.len),
+            records: AtomicU64::new(m.records),
+            sealed: AtomicBool::new(m.sealed),
+            durable: AtomicU64::new(m.len),
+            deleted: RwLock::new(false),
+        })
+    }
+
+    fn meta(&self) -> Meta {
+        Meta {
+            id: self.id,
+            len: self.len.load(Ordering::Acquire),
+            records: self.records.load(Ordering::Acquire),
+            sealed: self.sealed.load(Ordering::Acquire),
+        }
+    }
+
+    /// Keep the chunk from being deleted while the guard lives.
+    fn alive(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        let g = self.deleted.read().unwrap_or_else(PoisonError::into_inner);
+        if *g {
+            return Err(Error::NoChunk(self.id));
+        }
+        Ok(g)
+    }
+}
+
+type ChunkMap = BTreeMap<ChunkId, Arc<Chunk>>;
+
+/// An append-only chunk store in an objset of a pool.
+///
+/// All methods take `&self` and can be called from many threads. Appends to
+/// one chunk are serialized; appends to different chunks run in parallel.
+pub struct ChunkStore<'pool> {
+    os: Objset<'pool>,
+    options: Options,
+    chunks_zap: u64,
+    trash_zap: u64,
+    /// Every chunk, in memory.
+    chunks: RwLock<ChunkMap>,
+    /// Id of the next chunk; held while creating chunks.
+    next_id: Mutex<u64>,
+    recovery: Recovery,
+}
+
+impl<'pool> ChunkStore<'pool> {
+    /// Create the objset `<pool>/<name>` and an empty store in it.
+    pub fn create(pool: &'pool Pool, name: &str, options: Options) -> Result<Self> {
+        check_options(&options)?;
+        pool.create_objset(name)?;
+        Self::format(pool.open_objset(name)?, options)
+    }
+
+    /// Turn a new, empty objset into a store. This is [`ChunkStore::create`]
+    /// for an objset that was created differently, for example encrypted.
+    pub fn format(os: Objset<'pool>, options: Options) -> Result<Self> {
+        check_options(&options)?;
+        if os.zap_count(ROOT_ZAP)? != 0 {
+            return Err(Error::Invalid("the objset is not empty"));
+        }
+        let mut tx = os.tx();
+        tx.hold_new_zap()
+            .hold_new_zap()
+            .hold_zap(ROOT_ZAP, true, None);
+        let mut tx = tx.assign()?;
+        let zap_type = if os.is_encrypted() {
+            ObjectType::ZAP_ENC_METADATA
+        } else {
+            ObjectType::ZAP_METADATA
+        };
+        for (key, value) in [
+            (KEY_CHUNKS, tx.create_zap(zap_type)?),
+            (KEY_TRASH, tx.create_zap(zap_type)?),
+            (KEY_NEXT_ID, 1),
+            (KEY_CAPACITY, options.chunk_capacity),
+            (KEY_BLOCK_SIZE, options.block_size as u64),
+            (KEY_FORMAT, FORMAT),
+        ] {
+            tx.zap_add_u64(ROOT_ZAP, key, value)?;
+        }
+        tx.commit_sync();
+        Self::load(os)
+    }
+
+    /// Open the store in `<pool>/<name>`, recovering from a crash if there
+    /// was one (see [`ChunkStore::recovery`]).
+    pub fn open(pool: &'pool Pool, name: &str) -> Result<Self> {
+        Self::load(pool.open_objset(name)?)
+    }
+
+    /// Open a store read-only, typically from a snapshot (`"store@snap"`).
+    /// Changing it fails with an `EROFS` DMU error. Nothing is recovered: of
+    /// a store that crashed, this shows the last synced transaction group.
+    pub fn open_readonly(pool: &'pool Pool, name: &str) -> Result<Self> {
+        Self::load(pool.open_objset_readonly(name)?)
+    }
+
+    fn load(os: Objset<'pool>) -> Result<Self> {
+        let root = |key: &str| {
+            os.zap_lookup_u64(ROOT_ZAP, key).map_err(|e| {
+                if e.is_not_found() {
+                    Error::Format(format!("{key} is missing from the root ZAP"))
+                } else {
+                    e.into()
+                }
+            })
+        };
+        let format = root(KEY_FORMAT)?;
+        if format != FORMAT {
+            return Err(Error::Format(format!("unknown format version {format}")));
+        }
+        let options = Options {
+            chunk_capacity: root(KEY_CAPACITY)?,
+            block_size: root(KEY_BLOCK_SIZE)?
+                .try_into()
+                .map_err(|_| Error::Format("block size out of range".into()))?,
+        };
+        let (chunks_zap, trash_zap) = (root(KEY_CHUNKS)?, root(KEY_TRASH)?);
+        let next_id = Mutex::new(root(KEY_NEXT_ID)?);
+        let mut store = ChunkStore {
+            options,
+            chunks_zap,
+            trash_zap,
+            chunks: RwLock::default(),
+            next_id,
+            recovery: Recovery {
+                replayed_log_records: os.replayed_records(),
+                ..Recovery::default()
+            },
+            os,
+        };
+        store.recover()?;
+        Ok(store)
+    }
+
+    fn recover(&mut self) -> Result<()> {
+        let writable = !self.os.is_readonly();
+        let mut done = std::mem::take(&mut self.recovery);
+        if writable {
+            for (id, object) in self.directory(self.trash_zap)? {
+                self.reclaim(id, object)?;
+                done.finished_deletes += 1;
+            }
+        }
+        let mut chunks = ChunkMap::new();
+        let mut repaired = false;
+        for (id, object) in self.directory(self.chunks_zap)? {
+            let mut meta = Meta::decode(&self.os.read_bonus(object)?)
+                .filter(|m| m.id == id && m.len <= self.options.chunk_capacity)
+                .ok_or_else(|| Error::Format(format!("bad metadata for chunk {id}")))?;
+            if writable && !meta.sealed {
+                repaired |= self.recover_chunk(object, &mut meta, &mut done)?;
+            }
+            chunks.insert(id, Chunk::new(object, meta));
+        }
+        if repaired {
+            self.os.sync();
+        }
+        *self.chunks.get_mut().unwrap() = chunks;
+        self.recovery = done;
+        Ok(())
+    }
+
+    /// The bonus buffer is as of the last synced txg, but the intent log
+    /// replay may have added appends after that: only their data is logged.
+    /// Find them by walking the records from the checkpointed length.
+    fn recover_chunk(&self, object: u64, meta: &mut Meta, done: &mut Recovery) -> Result<bool> {
+        let mut scan = Scanner::new(object, meta.id, meta.len, self.options.chunk_capacity);
+        let mut records = 0;
+        while scan.next(&self.os)?.is_some() {
+            records += 1;
+        }
+        let tail = scan.pos();
+        // Whatever follows the last valid record is an append that was cut
+        // short. Appends are replayed in order from their first byte, so
+        // there is nothing further if there is nothing here.
+        let mut next = [0u8; HEADER_LEN];
+        self.os.read(object, tail, &mut next)?;
+        let torn = next != [0; HEADER_LEN];
+        if records == 0 && !torn {
+            return Ok(false);
+        }
+        done.recovered_chunks += (records > 0) as u64;
+        done.recovered_records += records;
+        done.recovered_bytes += tail - meta.len;
+        done.torn_chunks += torn as u64;
+        meta.len = tail;
+        meta.records += records;
+        let mut tx = self.os.tx();
+        tx.hold_bonus(object);
+        if torn {
+            tx.hold_free(object, tail, OBJECT_END);
+        }
+        let mut tx = tx.assign()?;
+        if torn {
+            tx.free_range(object, tail, OBJECT_END)?;
+        }
+        tx.write_bonus(object, &meta.encode())?;
+        tx.commit();
+        Ok(true)
+    }
+
+    fn directory(&self, zap: u64) -> Result<Vec<(ChunkId, u64)>> {
+        self.os
+            .zap_entries(zap)
+            .map(|e| {
+                let e = e?;
+                let id = u64::from_str_radix(&e.name, 16)
+                    .map_err(|_| Error::Format(format!("bad chunk name {:?}", e.name)))?;
+                Ok((ChunkId(id), e.first_integer))
+            })
+            .collect()
+    }
+
+    fn map(&self) -> RwLockReadGuard<'_, ChunkMap> {
+        self.chunks.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn map_mut(&self) -> RwLockWriteGuard<'_, ChunkMap> {
+        self.chunks.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn chunk(&self, id: ChunkId) -> Result<Arc<Chunk>> {
+        self.map().get(&id).cloned().ok_or(Error::NoChunk(id))
+    }
+
+    /// What opening this store had to repair.
+    pub fn recovery(&self) -> &Recovery {
+        &self.recovery
+    }
+
+    /// The options the store was created with.
+    pub fn options(&self) -> Options {
+        self.options
+    }
+
+    /// The objset under the store.
+    pub fn objset(&self) -> &Objset<'pool> {
+        &self.os
+    }
+
+    /// Create a chunk. Durable on return, which takes a transaction group
+    /// sync: use [`ChunkStore::create_chunks`] to have some in advance.
+    pub fn create_chunk(&self) -> Result<ChunkId> {
+        Ok(self.create_chunks(1)?[0])
+    }
+
+    /// Create `n` chunks (at most [`MAX_CREATE`]) for the price of one.
+    ///
+    /// The chunks must exist on disk before the first append: the intent log
+    /// replays writes, not object creations.
+    pub fn create_chunks(&self, n: usize) -> Result<Vec<ChunkId>> {
+        if !(1..=MAX_CREATE).contains(&n) {
+            return Err(Error::Invalid("number of chunks to create"));
+        }
+        let mut next_id = lock(&self.next_id);
+        let first = *next_id;
+        let mut tx = self.os.tx();
+        tx.hold_zap(self.chunks_zap, true, None)
+            .hold_zap(ROOT_ZAP, true, Some(KEY_NEXT_ID));
+        for _ in 0..n {
+            tx.hold_new_object();
+        }
+        let mut tx = tx.assign()?;
+        // From here the ids are used, whatever happens.
+        *next_id += n as u64;
+        tx.zap_update_u64(ROOT_ZAP, KEY_NEXT_ID, *next_id)?;
+        let data_type = if self.os.is_encrypted() {
+            ObjectType::UINT8_ENC_DATA
+        } else {
+            ObjectType::UINT8_DATA
+        };
+        let mut new = Vec::with_capacity(n);
+        for id in (first..).take(n).map(ChunkId) {
+            let meta = Meta {
+                id,
+                len: 0,
+                records: 0,
+                sealed: false,
+            };
+            let object =
+                tx.create_object_with(data_type, self.options.block_size, META_LEN as u16)?;
+            tx.write_bonus(object, &meta.encode())?;
+            tx.zap_add_u64(self.chunks_zap, &key(id), object)?;
+            new.push((id, Chunk::new(object, meta)));
+        }
+        tx.commit_sync();
+        let ids = new.iter().map(|(id, _)| *id).collect();
+        self.map_mut().extend(new);
+        Ok(ids)
+    }
+
+    /// Append one record to a chunk, and return its offset, to be given to
+    /// [`ChunkStore::read`]. Readers see it at once, but it is only durable
+    /// after [`ChunkStore::sync`].
+    pub fn append(&self, id: ChunkId, record: &[u8]) -> Result<u64> {
+        Ok(self.append_batch(id, &[record])?[0])
+    }
+
+    /// Append records next to each other in one transaction, and return
+    /// their offsets. After a crash before [`ChunkStore::sync`], any number
+    /// of the first records may be there without the others.
+    pub fn append_batch(&self, id: ChunkId, records: &[&[u8]]) -> Result<Vec<u64>> {
+        let mut size = 0usize;
+        for r in records {
+            size = size.saturating_add(r.len()).saturating_add(HEADER_LEN);
+        }
+        if records.is_empty() || size > MAX_APPEND {
+            return Err(Error::Invalid("size of the append"));
+        }
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let _writer = lock(&chunk.writer);
+        let mut meta = chunk.meta();
+        if meta.sealed {
+            return Err(Error::Sealed(id));
+        }
+        let start = meta.len;
+        if start + size as u64 > self.options.chunk_capacity {
+            return Err(Error::ChunkFull(id));
+        }
+        let mut data = Vec::with_capacity(size);
+        let mut offsets = Vec::with_capacity(records.len());
+        for r in records {
+            let offset = start + data.len() as u64;
+            encode(&mut data, id, offset, r);
+            offsets.push(offset);
+        }
+        meta.len += size as u64;
+        meta.records += records.len() as u64;
+
+        let mut tx = self.os.tx();
+        tx.hold_write(chunk.object, start, size as u64)
+            .hold_bonus(chunk.object);
+        let mut tx = tx.assign()?;
+        // Every append is logged, so what the log replays has no gaps.
+        tx.write_logged(chunk.object, start, &data)?;
+        tx.write_bonus(chunk.object, &meta.encode())?;
+        tx.commit();
+        chunk.records.store(meta.records, Ordering::Release);
+        chunk.len.store(meta.len, Ordering::Release);
+        Ok(offsets)
+    }
+
+    /// Make every record appended so far to a chunk durable, and return the
+    /// durable length. Concurrent calls share the log writes.
+    pub fn sync(&self, id: ChunkId) -> Result<u64> {
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let len = chunk.len.load(Ordering::Acquire);
+        if chunk.durable.load(Ordering::Acquire) < len {
+            self.os.commit_log()?;
+            chunk.durable.fetch_max(len, Ordering::AcqRel);
+        }
+        Ok(len)
+    }
+
+    /// Forbid further appends to a chunk, and return its final length.
+    /// Durable on return, along with every record of the chunk. Sealing a
+    /// sealed chunk does nothing.
+    pub fn seal(&self, id: ChunkId) -> Result<u64> {
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let _writer = lock(&chunk.writer);
+        let mut meta = chunk.meta();
+        if !meta.sealed {
+            meta.sealed = true;
+            let mut tx = self.os.tx();
+            tx.hold_bonus(chunk.object);
+            let mut tx = tx.assign()?;
+            tx.write_bonus(chunk.object, &meta.encode())?;
+            tx.commit_sync();
+            chunk.durable.store(meta.len, Ordering::Release);
+            chunk.sealed.store(true, Ordering::Release);
+        }
+        Ok(meta.len)
+    }
+
+    /// Read the record at `offset` of a chunk.
+    pub fn read(&self, id: ChunkId, offset: u64) -> Result<Vec<u8>> {
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let len = chunk.len.load(Ordering::Acquire);
+        if offset >= len {
+            return Err(Error::NoRecord(id, offset));
+        }
+        match Scanner::new(chunk.object, id, offset, len).next(&self.os)? {
+            Some((_, payload)) => Ok(payload),
+            None => Err(Error::NoRecord(id, offset)),
+        }
+    }
+
+    /// Iterate over the records of a chunk with their offsets, starting with
+    /// the one at `from` (0 for the first). Records appended after this call
+    /// are not returned.
+    pub fn records(&self, id: ChunkId, from: u64) -> Result<Records<'_, 'pool>> {
+        let chunk = self.chunk(id)?;
+        let len = chunk.len.load(Ordering::Acquire);
+        if from > len {
+            return Err(Error::NoRecord(id, from));
+        }
+        Ok(Records {
+            store: self,
+            scan: Scanner::new(chunk.object, id, from, len),
+            chunk,
+            end: len,
+            failed: false,
+        })
+    }
+
+    /// The state of a chunk.
+    pub fn info(&self, id: ChunkId) -> Result<ChunkInfo> {
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let _writer = lock(&chunk.writer);
+        let m = chunk.meta();
+        Ok(ChunkInfo {
+            id,
+            len: m.len,
+            durable_len: chunk.durable.load(Ordering::Acquire),
+            records: m.records,
+            sealed: m.sealed,
+            object: chunk.object,
+        })
+    }
+
+    /// The chunks of the store, oldest first.
+    pub fn chunks(&self) -> Vec<ChunkId> {
+        self.map().keys().copied().collect()
+    }
+
+    /// Delete a chunk, sealed or not, and free its space.
+    ///
+    /// The deletion is atomic, but only durable once its transaction group
+    /// syncs: after a crash, the chunk can be back, whole.
+    pub fn delete(&self, id: ChunkId) -> Result<()> {
+        let chunk = self.chunk(id)?;
+        {
+            let mut deleted = chunk
+                .deleted
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *deleted {
+                return Err(Error::NoChunk(id));
+            }
+            let name = key(id);
+            let mut tx = self.os.tx();
+            tx.hold_zap(self.chunks_zap, false, Some(&name))
+                .hold_zap(self.trash_zap, true, Some(&name))
+                .mark_netfree();
+            let mut tx = tx.assign()?;
+            tx.zap_add_u64(self.trash_zap, &name, chunk.object)?;
+            tx.zap_remove(self.chunks_zap, &name)?;
+            tx.commit();
+            *deleted = true;
+            self.map_mut().remove(&id);
+        }
+        self.reclaim(id, chunk.object)
+    }
+
+    /// Free the object of a chunk that is in the trash.
+    fn reclaim(&self, id: ChunkId, object: u64) -> Result<()> {
+        // The data takes as many transactions as it needs. The object goes
+        // in the same transaction as its trash entry: the entry must never
+        // outlive it, because its number can be reused for a new chunk.
+        self.os.free_long_range(object, 0, OBJECT_END)?;
+        let name = key(id);
+        let mut tx = self.os.tx();
+        tx.hold_free(object, 0, OBJECT_END)
+            .hold_zap(self.trash_zap, false, Some(&name))
+            .mark_netfree();
+        let mut tx = tx.assign()?;
+        tx.free_object(object)?;
+        tx.zap_remove(self.trash_zap, &name)?;
+        tx.commit();
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ChunkStore<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChunkStore")
+            .field("objset", &self.os)
+            .field("options", &self.options)
+            .field("chunks", &self.map().len())
+            .finish()
+    }
+}
+
+/// Iterator over the records of a chunk, see [`ChunkStore::records`].
+///
+/// It ends with [`Error::NoChunk`] if the chunk is deleted meanwhile.
+pub struct Records<'s, 'pool> {
+    store: &'s ChunkStore<'pool>,
+    chunk: Arc<Chunk>,
+    scan: Scanner,
+    end: u64,
+    failed: bool,
+}
+
+impl Iterator for Records<'_, '_> {
+    type Item = Result<(u64, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed || self.scan.pos() >= self.end {
+            return None;
+        }
+        let r = self.chunk.alive().and_then(|_alive| {
+            self.scan
+                .next(&self.store.os)?
+                .ok_or(Error::NoRecord(self.chunk.id, self.scan.pos()))
+        });
+        self.failed = r.is_err();
+        Some(r)
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn key(id: ChunkId) -> String {
+    format!("{:016x}", id.0)
+}
+
+fn check_options(o: &Options) -> Result<()> {
+    if !o.block_size.is_power_of_two() || !(4 << 10..=1 << 20).contains(&o.block_size) {
+        return Err(Error::Invalid("block size"));
+    }
+    // The upper bound keeps offsets far from overflowing.
+    if !(o.block_size as u64..=1 << 40).contains(&o.chunk_capacity) {
+        return Err(Error::Invalid("chunk capacity"));
+    }
+    Ok(())
+}

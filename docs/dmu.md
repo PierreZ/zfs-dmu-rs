@@ -731,6 +731,10 @@ a durable append costs about 0.3 ms instead of about 6 ms with
 journal entries, writes a sixth without logging, and aborts. After the
 import, the five entries come back from the log and the sixth is gone.
 
+For a complete user of the log, with crash recovery, see the
+[log store](log-store.md) (example
+[`logstore`](../crates/zfs-log-store/examples/logstore.rs)).
+
 Things to know:
 
 - **The first `zil_commit` of an objset waits for a txg**: creating the log

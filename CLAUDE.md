@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Experiments driving the ZFS DMU from Rust through OpenZFS's userspace
-`libzpool`. Not published to crates.io (both crates are `publish = false`).
+`libzpool`. Not published to crates.io (all crates are `publish = false`).
 
 ## Build and test
 
@@ -31,6 +31,9 @@ tracked files.
 - `crates/zfs-dmu`: the safe API (`pool.rs`, `objset.rs`, `tx.rs`, `zap.rs`,
   `blocks.rs`, `bclone.rs`, `crypto.rs`, `sa.rs`, `datasets.rs`, `props.rs`, `health.rs`, `vdevs.rs`, `raidz.rs`, `trim.rs`, `removal.rs`, `checkpoint.rs`, `tunables.rs`, `send.rs`, `zil.rs`, `types.rs`),
   with tests in `tests/dmu.rs` and examples in `examples/`.
+- `crates/zfs-log-store`: an append-only chunk store on the public API of
+  `zfs-dmu` only (`forbid(unsafe_code)`). Design in `docs/log-store.md`. Two rules recovery depends on: chunks are synced
+  before their first append, and every append goes through `write_logged`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.
 
