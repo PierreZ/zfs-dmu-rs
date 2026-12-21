@@ -49,6 +49,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`blocks`](crates/zfs-dmu/examples/blocks.rs) | Walk the block tree: DVAs, sizes, compression, checksums, birth txgs, embedded blocks, COW up to the root |
 | [`changes`](crates/zfs-dmu/examples/changes.rs) | What changed since a txg, like `zfs send -i`: birth-txg pruning, changed objects, SEEK_DATA/SEEK_HOLE |
 | [`clones`](crates/zfs-dmu/examples/clones.rs) | Writable clones of a snapshot sharing blocks, space accounting, and `promote` |
+| [`rollback`](crates/zfs-dmu/examples/rollback.rs) | Listing snapshots, rolling a dataset back (and further back), renaming datasets and snapshots |
 | [`properties`](crates/zfs-dmu/examples/properties.rs) | `zfs set` from the DMU's side: compression algorithms compared, checksums, `copies`, dedup |
 | [`dnodes`](crates/zfs-dmu/examples/dnodes.rs) | Large dnodes: per-object metadata in the bonus buffer instead of a data block, and what it buys |
 | [`selfheal`](crates/zfs-dmu/examples/selfheal.rs) | Corrupt vdev files behind ZFS's back: mirror reads self-heal, a scrub repairs the rest, `copies=1` versus `copies=2` |

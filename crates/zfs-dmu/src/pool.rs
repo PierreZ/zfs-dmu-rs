@@ -542,12 +542,17 @@ fn no_cachefile_props() -> NvList {
     props
 }
 
-type NameCheck =
+pub(crate) type NameCheck =
     unsafe extern "C" fn(*const c_char, *mut sys::namecheck_err_t, *mut c_char) -> c_int;
 
 /// Validate a name with the same rules as `zpool(8)` / `zfs(8)`. libzpool
 /// itself trusts its callers here, and some invalid names trip assertions.
-fn namecheck(op: &'static str, kind: &str, check: NameCheck, name: &str) -> Result<CString> {
+pub(crate) fn namecheck(
+    op: &'static str,
+    kind: &str,
+    check: NameCheck,
+    name: &str,
+) -> Result<CString> {
     let c = CString::new(name)
         .map_err(|_| Error::invalid(op, format!("{kind} name contains a NUL byte")))?;
     let mut why: sys::namecheck_err_t = 0;

@@ -215,35 +215,7 @@ impl<'pool> Objset<'pool> {
             let dp = sys::dmu_objset_pool(self.raw());
             let ds = sys::dmu_objset_ds(self.raw());
             sys::dsl_pool_config_enter(dp, tag);
-            let mut prev = [0 as std::os::raw::c_char; 256];
-            let prev_snapshot = if sys::dsl_get_prev_snap(ds, prev.as_mut_ptr()) == 0 {
-                let p = CStr::from_ptr(prev.as_ptr()).to_string_lossy().into_owned();
-                (!p.is_empty()).then_some(p)
-            } else {
-                None
-            };
-            let mut written = 0;
-            let written_bytes = (sys::dsl_get_written(ds, &mut written) == 0).then_some(written);
-            let info = DatasetInfo {
-                id: sys::dsl_get_objsetid(ds),
-                guid: sys::dsl_get_guid(ds),
-                creation_txg: sys::dsl_get_creationtxg(ds),
-                creation_time: sys::dsl_get_creation(ds),
-                referenced_bytes: sys::dsl_get_referenced(ds),
-                logical_referenced_bytes: sys::dsl_get_logicalreferenced(ds),
-                used_bytes: sys::dsl_get_used(ds),
-                unique_bytes: sys::dsl_get_unique(ds),
-                available_bytes: sys::dsl_get_available(ds),
-                compress_ratio_percent: sys::dsl_get_compressratio(ds),
-                // dsl_get_numclones ASSERTs that the dataset is a snapshot.
-                num_clones: if self.is_snapshot() {
-                    sys::dsl_get_numclones(ds)
-                } else {
-                    0
-                },
-                prev_snapshot,
-                written_bytes,
-            };
+            let info = dataset_info_of(ds, self.is_snapshot());
             sys::dsl_pool_config_exit(dp, tag);
             info
         }
@@ -589,6 +561,45 @@ impl Iterator for Objects<'_, '_> {
                 self.done = true;
                 Some(Err(Error::from_errno("dmu_object_next", e)))
             }
+        }
+    }
+}
+
+/// Read the properties of a held dataset.
+///
+/// # Safety
+/// `ds` must be a held `dsl_dataset_t` and the caller must hold the pool
+/// configuration lock (`dsl_pool_config_enter`).
+pub(crate) unsafe fn dataset_info_of(ds: *mut sys::dsl_dataset, is_snapshot: bool) -> DatasetInfo {
+    unsafe {
+        let mut prev = [0 as std::os::raw::c_char; 256];
+        let prev_snapshot = if sys::dsl_get_prev_snap(ds, prev.as_mut_ptr()) == 0 {
+            let p = CStr::from_ptr(prev.as_ptr()).to_string_lossy().into_owned();
+            (!p.is_empty()).then_some(p)
+        } else {
+            None
+        };
+        let mut written = 0;
+        let written_bytes = (sys::dsl_get_written(ds, &mut written) == 0).then_some(written);
+        DatasetInfo {
+            id: sys::dsl_get_objsetid(ds),
+            guid: sys::dsl_get_guid(ds),
+            creation_txg: sys::dsl_get_creationtxg(ds),
+            creation_time: sys::dsl_get_creation(ds),
+            referenced_bytes: sys::dsl_get_referenced(ds),
+            logical_referenced_bytes: sys::dsl_get_logicalreferenced(ds),
+            used_bytes: sys::dsl_get_used(ds),
+            unique_bytes: sys::dsl_get_unique(ds),
+            available_bytes: sys::dsl_get_available(ds),
+            compress_ratio_percent: sys::dsl_get_compressratio(ds),
+            // dsl_get_numclones ASSERTs that the dataset is a snapshot.
+            num_clones: if is_snapshot {
+                sys::dsl_get_numclones(ds)
+            } else {
+                0
+            },
+            prev_snapshot,
+            written_bytes,
         }
     }
 }

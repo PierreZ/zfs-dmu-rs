@@ -16,7 +16,8 @@
 //! # Map
 //!
 //! * [`Pool`]: create, import, export and destroy pools; objsets, snapshots,
-//!   clones and promote; dataset properties ([`Pool::set_property`]); send
+//!   clones and promote; listing ([`Pool::datasets`], [`Pool::snapshots`]),
+//!   [`Pool::rollback`] and renames; dataset properties ([`Pool::set_property`]); send
 //!   streams ([`Pool::send`], [`Pool::receive`]); vdev health and scrubs
 //!   ([`Pool::vdev_tree`], [`Pool::scrub`]).
 //! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
@@ -70,6 +71,7 @@
 #![warn(missing_docs)]
 
 pub mod blocks;
+mod datasets;
 mod error;
 mod health;
 mod objset;
@@ -83,6 +85,7 @@ pub mod zap;
 mod zil;
 
 pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
+pub use datasets::Snapshot;
 pub use error::{Error, Result};
 pub use health::{ScanStatus, VdevStatus, VDEV_LABEL_START_SIZE};
 pub use objset::{DatasetInfo, Objects, Objset};

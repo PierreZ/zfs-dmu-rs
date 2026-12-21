@@ -17,7 +17,7 @@ Every concept below links to a runnable example. Run any of them with
 - [7. Copy-on-write, snapshots and space](#7-copy-on-write-snapshots-and-space):
   [block pointers](#block-pointers-seen-from-rust),
   [finding what changed](#finding-what-changed), [clones](#clones),
-  [send streams](#send-streams)
+  [rollback and renames](#rollback-and-renames), [send streams](#send-streams)
 - [8. The ZAP](#8-the-zap)
 - [9. The bonus buffer](#9-the-bonus-buffer), [large dnodes](#large-dnodes)
 - [10. How the ZPL, zvols and Lustre use the DMU](#10-how-the-zpl-zvols-and-lustre-use-the-dmu)
@@ -605,6 +605,32 @@ The snapshot cannot be destroyed while a clone depends on it.
 takes over the snapshot (and those before it), and the old origin becomes
 the clone. This is how you "keep" a clone and drop the original.
 
+### Rollback and renames
+
+*Example: [`rollback`](../crates/zfs-dmu/examples/rollback.rs).*
+
+Rollback (`Pool::rollback`, `dsl_dataset_rollback`) is the inverse of a
+snapshot, and just as cheap: in one sync task the live dataset gets a copy of
+its latest snapshot's root block pointer, and every block born since that
+snapshot is freed. Only the latest snapshot is a valid target; `zfs rollback
+-r` destroys the newer ones first. Two rules come from the sync task's check
+function: the dataset must not be owned (an open `Objset` makes it `EBUSY`),
+and the snapshot must not have been taken in the txg that is still open
+(`EAGAIN`; `Pool::rollback` waits for a sync and retries once).
+
+`Pool::snapshots` lists a dataset's snapshots with `dmu_objset_find`
+(`DS_FIND_SNAPSHOTS`) and reads each one's properties under a short
+`dsl_dataset_hold`. A snapshot's `unique` bytes are what destroying it would
+free. Right after a rollback, the snapshot it rolled back to has no unique
+bytes left: the live dataset now references every one of its blocks.
+
+Renames (`Pool::rename` with `dsl_dir_rename`, and `Pool::rename_snapshot`
+with `dsl_dataset_rename_snapshot`) only rewrite names in the MOS: the
+child-name ZAP of the parent dsl_dir, or the dataset's snapshot-name ZAP.
+Object numbers and blocks do not change, and snapshots follow their dataset.
+The safe API refuses to rename an open objset (`dsl_dataset_long_held`),
+because the `Objset` would keep its old name.
+
 ### Send streams
 
 *Example: [`replicate`](../crates/zfs-dmu/examples/replicate.rs).*
@@ -847,6 +873,9 @@ Limits:
 | `dmu_offset_next` | `Objset::next_data`, `next_hole` | `SEEK_DATA` / `SEEK_HOLE`; no dirty data |
 | `traverse_dataset` | `Objset::traverse(since_txg, f)` → `BlockPointer`, `Visit` | Reports holes and level -3 dnode visits |
 | `dsl_dataset_clone` / `dsl_dataset_promote` | `Pool::clone_snapshot` / `Pool::promote` | |
+| `dsl_dataset_rollback` | `Pool::rollback` | Latest snapshot only; dataset must be closed |
+| `dsl_dir_rename` / `dsl_dataset_rename_snapshot` | `Pool::rename` / `Pool::rename_snapshot` | Refused while open |
+| `dmu_objset_find` | `Pool::datasets`, `Pool::snapshots` → `Snapshot` | Snapshots oldest first |
 | `dsl_get_*` under `dsl_pool_config_enter` | `Objset::dataset_info()` → `DatasetInfo` | referenced, used, unique, compressratio, origin... |
 
 Lifetimes encode the ownership rules: a `Tx` cannot outlive its `Objset`, and

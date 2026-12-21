@@ -17,6 +17,7 @@
 #include <sys/zap.h>
 #include <sys/dsl_destroy.h>
 #include <sys/dsl_dataset.h>
+#include <sys/dsl_dir.h>
 #include <sys/dsl_pool.h>
 #include <sys/dmu_traverse.h>
 #include <libnvpair.h>

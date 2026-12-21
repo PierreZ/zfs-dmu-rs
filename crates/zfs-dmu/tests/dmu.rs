@@ -1401,3 +1401,63 @@ fn logged_writes_survive_a_crash() {
     drop(os);
     pool.destroy().unwrap();
 }
+
+#[test]
+fn list_rollback_and_rename() {
+    let (_dir, pool) = fresh_pool("rollback");
+    pool.create_objset("a").unwrap();
+    pool.create_objset("b").unwrap();
+    assert_eq!(pool.datasets().unwrap(), ["", "a", "b"]);
+    assert!(pool.snapshots("a").unwrap().is_empty());
+
+    // Nothing to roll back to yet.
+    let err = pool.rollback("a").unwrap_err();
+    assert_eq!(err.errno(), 3, "{err}");
+
+    let obj = {
+        let os = pool.open_objset("a").unwrap();
+        new_object_with(&os, b"version 1", 4096)
+    };
+    // Snapshot in the open txg: rollback has to wait for it to sync (EAGAIN).
+    pool.snapshot("a", "v1").unwrap();
+    {
+        let os = pool.open_objset("a").unwrap();
+        overwrite(&os, obj, 0, b"version 2");
+    }
+    pool.sync();
+    pool.snapshot("a", "v2").unwrap();
+    {
+        let os = pool.open_objset("a").unwrap();
+        overwrite(&os, obj, 0, b"version 3");
+        // Busy while open.
+        assert_eq!(pool.rollback("a").unwrap_err().errno(), 16);
+        assert_eq!(pool.rename("a", "c").unwrap_err().errno(), 16);
+    }
+
+    let snaps = pool.snapshots("a").unwrap();
+    let names: Vec<_> = snaps.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["v1", "v2"]);
+    assert!(snaps[0].info.creation_txg < snaps[1].info.creation_txg);
+
+    assert_eq!(pool.rollback("a").unwrap(), "v2");
+    let read = |pool: &Pool, ds: &str| {
+        let os = pool.open_objset_readonly(ds).unwrap();
+        os.read_vec(obj, 0, 9).unwrap()
+    };
+    assert_eq!(read(&pool, "a"), b"version 2");
+    // Only the latest snapshot is a target: drop v2 to go back to v1.
+    pool.destroy_snapshot("a", "v2").unwrap();
+    assert_eq!(pool.rollback("a").unwrap(), "v1");
+    assert_eq!(read(&pool, "a"), b"version 1");
+
+    // Renames: snapshots follow their dataset.
+    pool.rename("a", "c").unwrap();
+    assert_eq!(pool.datasets().unwrap(), ["", "b", "c"]);
+    pool.rename_snapshot("c", "v1", "first").unwrap();
+    assert_eq!(read(&pool, "c@first"), b"version 1");
+    assert!(pool.rename("c", "b").unwrap_err().is_already_exists());
+    assert!(pool.rename("", "x").is_err());
+    assert!(pool.rename("c", "x@y").is_err());
+    assert!(pool.rename_snapshot("c", "first", "bad/name").is_err());
+    assert!(pool.rename("missing", "y").unwrap_err().is_not_found());
+}
