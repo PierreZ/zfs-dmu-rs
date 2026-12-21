@@ -1562,3 +1562,39 @@ fn new_zaps_need_their_own_reservation() {
     tx.create_zap(ObjectType::ZAP_DATA).unwrap();
     tx.commit();
 }
+
+#[test]
+fn sending_an_encrypted_dataset_decrypts_it() {
+    let (dir, src) = fresh_pool("encsend-src");
+    let (_dir2, dst) = fresh_pool("encsend-dst");
+    let key = [3u8; zfs_dmu::WRAPPING_KEY_LEN];
+    src.create_encrypted_objset("vault", zfs_dmu::Encryption::Aes128Gcm, &key)
+        .unwrap();
+    src.set_property("vault", "compression", "off").unwrap();
+    let marker = b"SEND-MARKER-0123456789abcdefghij";
+    let data: Vec<u8> = marker.iter().copied().cycle().take(32 * 1024).collect();
+    let obj = {
+        let os = src.open_objset("vault").unwrap();
+        new_object_with(&os, &data, 128 * 1024)
+    };
+    src.snapshot("vault", "s1").unwrap();
+
+    // A regular stream carries plaintext, so it needs the key...
+    let stream = dir.path().join("s1.zstream");
+    src.send(
+        "vault@s1",
+        None,
+        &mut std::fs::File::create(&stream).unwrap(),
+    )
+    .unwrap();
+    let bytes = std::fs::read(&stream).unwrap();
+    assert!(bytes.windows(marker.len()).any(|w| w == marker));
+    src.unload_key("vault").unwrap();
+    assert!(src.send("vault@s1", None, &mut Vec::new()).is_err());
+
+    // ...and is received as an unencrypted dataset.
+    dst.receive("copy@s1", &stream).unwrap();
+    assert_eq!(dst.property("copy", "encryption").unwrap(), "off");
+    let copy = dst.open_objset_readonly("copy").unwrap();
+    assert_eq!(copy.read_vec(obj, 0, data.len()).unwrap(), data);
+}

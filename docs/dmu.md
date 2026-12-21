@@ -318,6 +318,14 @@ is). `BlockPointer::encrypted` and `authenticated` decode `BP_USES_CRYPT`.
 An encrypted block pointer has only two DVAs: the third slot holds the salt
 and IV, and the last two checksum words are the MAC.
 
+Sending an encrypted dataset with `Pool::send` decrypts it: the stream
+carries plaintext, needs the key loaded, and is received as an unencrypted
+dataset. `zfs send -w` (raw, `rawok`) sends the ciphertext and the wrapped
+keys instead, but OpenZFS only receives raw streams of ZPL filesystems and
+zvols: `dsl_crypto_recv_raw_objset_check` rejects `DMU_OST_OTHER` with
+`EINVAL`. Raw replication of these objsets is therefore not possible, and
+this crate does not offer it.
+
 ## 5. dbufs and the ARC
 
 In memory, the DMU caches object blocks as **dbufs** (`dmu_buf_impl_t`, with
