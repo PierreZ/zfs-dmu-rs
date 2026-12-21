@@ -746,6 +746,9 @@ Things to know:
   get its writes back. Here, create objects with `commit_sync` before you
   rely on the log for them. A replayed write to an object that no longer
   exists is skipped.
+- **An error during replay drops the rest of the log**, for every object.
+  This crate skips the write instead when it continues a block that cannot be
+  read back (`Objset::skipped_records`).
 - **A log vdev takes the log blocks** when the pool has one (see
   "Allocation classes" in section 2); otherwise they are allocated from
   space reserved on the normal vdevs (`embedded_log` class).
@@ -1262,6 +1265,7 @@ Limits:
 | `dmu_tx_commit` | `Tx::commit`, `Tx::commit_sync`, `Drop for Tx` | An assigned tx always commits |
 | `zil_open` + `zil_replay` / `zil_close` | `Pool::open_objset` / `Drop for Objset` | Replays `TX_WRITE` records; `Objset::replayed_records` |
 | `zil_itx_create` + `zil_itx_assign` | `Tx::write_logged` | `WR_COPIED` or `WR_NEED_COPY` |
+| `spa_freeze` | `Pool::freeze` | Crash tests: only the intent log reaches the disk from here |
 | `zil_commit` | `Objset::commit_log` | Durable without waiting for the txg |
 | `dmu_read` | `Objset::read`, `read_vec` | Holes read as zeroes |
 | `dmu_buf_hold` / `dmu_buf_rele` | `Objset::with_block(obj, off, f)` | Borrow a block, zero copy |
