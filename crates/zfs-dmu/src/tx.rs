@@ -79,6 +79,13 @@ enum Hold {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Kind {
+    Any,
+    Zap,
+    Data,
+}
+
 /// Largest object number a DMU object can have (`DN_MAX_OBJECT`, 2^48).
 pub const MAX_OBJECT: u64 = 1 << 48;
 
@@ -137,21 +144,28 @@ impl<'os> TxBuilder<'os> {
         }
     }
 
-    /// Validate the object number and check that the object exists (and is
-    /// a ZAP when `zap` is set), so that errors are reported precisely and
+    /// Validate the object number and check that the object exists and is
+    /// (or is not) a ZAP, so that errors are reported precisely and
     /// libzpool's VERIFYs on the object type cannot trigger.
-    fn check_existing(&self, op: &'static str, object: u64, zap: bool) -> Result<()> {
+    fn check_existing(&self, op: &'static str, object: u64, kind: Kind) -> Result<()> {
         check_object(op, object)?;
         let info = self.os.object_info(object).map_err(|e| {
             Error::from_errno(op, e.errno()).with_detail(format!("object {object}"))
         })?;
-        if zap && !info.object_type.is_zap() {
-            return Err(Error::invalid(
+        let zap = info.object_type.is_zap();
+        match kind {
+            Kind::Zap if !zap => Err(Error::invalid(
                 op,
                 format!("object {object} is a {:?}, not a ZAP", info.object_type),
-            ));
+            )),
+            // Raw writes or partial frees would silently corrupt the ZAP
+            // (every later ZAP call on it then fails with EIO).
+            Kind::Data if zap => Err(Error::invalid(
+                op,
+                format!("object {object} is a ZAP: change it with the zap_* calls"),
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn fail(&mut self, e: Error) {
@@ -165,7 +179,7 @@ impl<'os> TxBuilder<'os> {
     /// `len` is limited to [`MAX_ACCESS`]; declare several holds for bigger
     /// writes (or split them over several transactions).
     pub fn hold_write(&mut self, object: u64, offset: u64, len: u64) -> &mut Self {
-        if let Err(e) = self.check_existing("dmu_tx_hold_write", object, false) {
+        if let Err(e) = self.check_existing("dmu_tx_hold_write", object, Kind::Data) {
             self.fail(e);
             return self;
         }
@@ -202,7 +216,7 @@ impl<'os> TxBuilder<'os> {
 
     /// Declare a modification of the bonus buffer of an existing `object`.
     pub fn hold_bonus(&mut self, object: u64) -> &mut Self {
-        if let Err(e) = self.check_existing("dmu_tx_hold_bonus", object, false) {
+        if let Err(e) = self.check_existing("dmu_tx_hold_bonus", object, Kind::Any) {
             self.fail(e);
             return self;
         }
@@ -215,7 +229,16 @@ impl<'os> TxBuilder<'os> {
     /// (punched into a hole). Use `0, OBJECT_END` to free the whole object
     /// with [`Tx::free_object`].
     pub fn hold_free(&mut self, object: u64, offset: u64, len: u64) -> &mut Self {
-        if let Err(e) = self.check_existing("dmu_tx_hold_free", object, false) {
+        if let Err(e) = self.check_existing(
+            "dmu_tx_hold_free",
+            object,
+            // Freeing a whole ZAP is fine, punching holes in one is not.
+            if offset == 0 && len == OBJECT_END {
+                Kind::Any
+            } else {
+                Kind::Data
+            },
+        ) {
             self.fail(e);
             return self;
         }
@@ -238,7 +261,7 @@ impl<'os> TxBuilder<'os> {
     /// DMU reserve less space.
     pub fn hold_zap(&mut self, object: u64, add: bool, name: Option<&str>) -> &mut Self {
         // dmu_tx_hold_zap VERIFYs that the object is a ZAP.
-        if let Err(e) = self.check_existing("dmu_tx_hold_zap", object, true) {
+        if let Err(e) = self.check_existing("dmu_tx_hold_zap", object, Kind::Zap) {
             self.fail(e);
             return self;
         }
@@ -438,6 +461,14 @@ impl<'os> Tx<'os> {
     ) -> Result<u64> {
         const OP: &str = "dmu_object_alloc";
         ty.validate_alloc(OP)?;
+        if ty.is_zap() {
+            // An object of a ZAP type that zap_create did not initialize
+            // would pass the ZAP hold checks and then fail every ZAP call.
+            return Err(Error::invalid(
+                OP,
+                format!("{ty:?} is a ZAP type: use Tx::create_zap"),
+            ));
+        }
         if !block_size.is_power_of_two()
             || !(sys::SPA_MINBLOCKSIZE..=sys::SPA_MAXBLOCKSIZE).contains(&block_size)
         {
@@ -509,6 +540,12 @@ impl<'os> Tx<'os> {
         self.require("dmu_write", ok, || {
             format!("write of {len} bytes at {offset} in object {object}")
         })?;
+        if self.created_zaps.contains(&object) {
+            return Err(Error::invalid(
+                "dmu_write",
+                format!("object {object} is a ZAP: change it with the zap_* calls"),
+            ));
+        }
         let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
             sys::dmu_write(
@@ -645,6 +682,12 @@ impl<'os> Tx<'os> {
             self.free_declared(object, offset, len),
             || format!("free of {len} bytes at {offset} in object {object}"),
         )?;
+        if self.os.object_info(object)?.object_type.is_zap() {
+            return Err(Error::invalid(
+                "dmu_free_range",
+                format!("object {object} is a ZAP: use free_object or the zap_* calls"),
+            ));
+        }
         let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
         check("dmu_free_range", unsafe {
             sys::dmu_free_range(self.os.raw(), object, offset, len, self.tx.as_ptr())
