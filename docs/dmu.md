@@ -207,6 +207,29 @@ allocator picks the class of each block when it allocates it
 `Pool::class_allocated` (`metaslab_class_get_alloc`) shows the space per
 class, and `VdevStatus::bytes_written` shows the traffic per vdev.
 
+**TRIM and initialization.** *Example:
+[`trim`](../crates/zfs-dmu/examples/trim.rs), test `trim_and_initialize`.*
+Freeing a block only updates the metaslab's space map: the device never
+hears about it. Two background passes walk the free space of every leaf vdev
+instead (`vdev_trim.c`, `vdev_initialize.c`), one thread per leaf, metaslab
+by metaslab, skipping what is allocated:
+
+- a **manual TRIM** (`zpool trim`, `spa_vdev_trim`, `Pool::trim`) tells
+  the device that the free ranges hold nothing. On a file vdev, libzpool
+  punches holes in the file (`fallocate(PUNCH_HOLE)`), so the example can
+  watch it: 128 MiB written then destroyed leave the sparse file at
+  129 MiB, and the TRIM brings it down to about 31 MiB. The `autotrim` pool
+  property does the same continuously, but only on recently freed ranges,
+  batched over `zfs_trim_txg_batch` (32) txgs and skipping ranges of
+  32 KiB or less, so an occasional manual TRIM still helps.
+- **initialization** (`zpool initialize`, `spa_vdev_initialize`,
+  `Pool::initialize`) writes a pattern (`0xdeadbeef`) over the free space,
+  so that a thin-provisioned device allocates it before real writes need it.
+  In the example the file grows to 403 MiB of its 512 MiB.
+
+Both can be suspended (progress kept) or canceled, and report per-leaf
+progress in `vdev_stat_t` (`VdevStatus::trim`, `VdevStatus::initialize`).
+
 **Changing disks: resilvering.** *Example:
 [`resilver`](../crates/zfs-dmu/examples/resilver.rs), test
 `attach_offline_replace_detach_add`.* Every leaf vdev keeps a **dirty time
@@ -1194,6 +1217,7 @@ Limits:
 | `spa_vdev_attach` on a raidz vdev, `spa_raidz_expand_get_stats` | `Pool::expand_raidz`, `Pool::raidz_expansion`, `Pool::wait_raidz_expansion` | Stats read from the `spa_get_stats` config |
 | `spa_vdev_add` with `alloc_bias` / `is_log` | `Pool::add_class_vdevs(vdevs, layout, VdevClass)` | special, dedup or log; a log is a disk or a mirror |
 | `metaslab_class_get_alloc(spa_{normal,special,dedup,log}_class)` | `Pool::class_allocated` | |
+| `spa_vdev_trim`, `spa_vdev_initialize` | `Pool::trim(LeafCommand, rate)`, `Pool::initialize(LeafCommand)`, `Pool::wait_trim`, `Pool::wait_initialize` | Every file/disk leaf; progress in `VdevStatus::trim` / `initialize` |
 | `spa_vdev_attach(replacing, rebuild)` with a `dspare` leaf, `vdev_rebuild_stat_t` | `Pool::replace_with_distributed_spare`, `Pool::rebuild_status`, `Pool::wait_rebuild` | Sequential rebuild, then an automatic scrub |
 | `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |
 | `spa_checkpoint` / `spa_checkpoint_discard` / `spa_checkpoint_get_stats` | `Pool::checkpoint`, `Pool::discard_checkpoint`, `Pool::checkpoint_status` | Discard is asynchronous: `Pool::wait_checkpoint_discarded` |
