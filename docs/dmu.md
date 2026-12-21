@@ -127,6 +127,35 @@ file vdev or a mirror child, the block is at byte `4 MiB + offset`. The
 error counters (`Pool::vdev_tree`, from `spa_get_stats`, the nvlist that
 `zpool status` prints) live in memory and start at zero on each import.
 
+**Changing disks: resilvering.** *Example:
+[`resilver`](../crates/zfs-dmu/examples/resilver.rs), test
+`attach_offline_replace_detach_add`.* Every leaf vdev keeps a **dirty time
+log** (DTL): the ranges of txgs for which it is missing writes, because it
+was offline, unreachable, or did not exist yet. A **resilver** is a scan
+like a scrub, with one difference: it skips every block whose birth txg is
+outside the DTLs, and since the birth txg of a whole subtree is bounded by
+the one in its parent's block pointer, it skips entire subtrees without
+reading them. The example shows the consequences:
+
+- `zpool attach` (`spa_vdev_attach`, `Pool::attach`) turns a disk into a
+  mirror, or adds a side to one. The new side's DTL covers all of history,
+  so it gets every block.
+- `zpool offline` (`vdev_offline`, `Pool::offline`) keeps the pool running
+  on the other sides, `DEGRADED`. Bringing the disk back (`vdev_online`,
+  `Pool::online`) resilvers only the txgs it missed: in the example, 6 MiB
+  out of 30.
+- `zpool replace` (`Pool::replace`) attaches the new disk under a
+  temporary `replacing` vdev, resilvers it, and detaches the old one once
+  the resilver is done (an async task, `spa_vdev_resilver_done`).
+- `zpool detach` (`spa_vdev_detach`) and `zpool add` (`spa_vdev_add`,
+  `Pool::add_vdevs`) shrink a mirror and add a top-level vdev. Existing
+  data stays where it is; the allocator favours the emptier top-level vdev
+  for new writes, which is how a pool rebalances over time.
+
+These are the same functions the `zpool` ioctls call, and they refuse what
+would lose data (offlining the last good copy: `EBUSY`; a smaller disk:
+`EOVERFLOW`; detaching from a non-mirror: `ENOTSUP`).
+
 **The uberblock.** The root of the tree is the *uberblock*. Each vdev has four
 copies of the **label** (two at the start of the device, two at the end), and
 each label holds a 128 KiB ring of uberblocks. Every transaction group that
@@ -971,6 +1000,8 @@ Limits:
 | `dmu_recv_begin` / `dmu_recv_stream` / `dmu_recv_end` | `Pool::receive(snap, path)` | Like `zfs receive` (no `-F`) |
 | `spa_get_stats` (vdev tree + `vdev_stat_t`) | `Pool::vdev_tree` → `VdevStatus` | State, read/write/checksum errors, self-healed bytes |
 | `spa_scan(POOL_SCAN_SCRUB)` / `spa_scan_get_stats` | `Pool::scrub`, `scan_status`, `wait_scan` | `wait_scan` forces txg syncs |
+| `spa_vdev_attach` / `spa_vdev_detach` / `spa_vdev_add` | `Pool::attach`, `Pool::replace`, `Pool::detach`, `Pool::add_vdevs` | Leaves addressed by path; resilver via `wait_scan` |
+| `vdev_offline` / `vdev_online` | `Pool::offline`, `Pool::online` | DTLs make the resilver incremental |
 | `metaslab_class_get_alloc`, `ddt_get_pool_dedup_ratio` | `Pool::allocated_bytes`, `Pool::dedup_ratio_percent` | Pool-wide, as of the last synced txg |
 | `zap_create` | `Tx::create_zap` | Needs `hold_new_zap` |
 | `dmu_write` | `Tx::write` | Checked against write holds |

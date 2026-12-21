@@ -88,54 +88,7 @@ impl Pool {
     ) -> Result<Pool> {
         runtime::init();
         let cname = pool_name("spa_create", name)?;
-        if vdevs.is_empty() {
-            return Err(Error::invalid(
-                "spa_create",
-                "a pool needs at least one vdev",
-            ));
-        }
-        if layout == Layout::Mirror && vdevs.len() < 2 {
-            return Err(Error::invalid(
-                "spa_create",
-                "a mirror needs at least two vdevs",
-            ));
-        }
-
-        let mut leaves = Vec::with_capacity(vdevs.len());
-        for v in vdevs {
-            let v = v.as_ref();
-            if !v.is_absolute() {
-                return Err(Error::invalid(
-                    "spa_create",
-                    format!("vdev path {} is not absolute", v.display()),
-                ));
-            }
-            let md = std::fs::metadata(v).map_err(|e| io_err("spa_create", e))?;
-            let kind = if md.is_file() {
-                sys::VDEV_TYPE_FILE
-            } else {
-                sys::VDEV_TYPE_DISK
-            };
-            let leaf = NvList::new();
-            leaf.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(kind));
-            leaf.add_str(sys::ZPOOL_CONFIG_PATH, &path_cstring("spa_create", v)?);
-            leaf.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
-            leaves.push(leaf);
-        }
-
-        let children = match layout {
-            Layout::Stripe => leaves,
-            Layout::Mirror => {
-                let mirror = NvList::new();
-                mirror.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(sys::VDEV_TYPE_MIRROR));
-                mirror.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
-                mirror.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &leaves);
-                vec![mirror]
-            }
-        };
-        let root = NvList::new();
-        root.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(sys::VDEV_TYPE_ROOT));
-        root.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &children);
+        let root = vdev_root("spa_create", vdevs, layout)?;
 
         let props = no_cachefile_props();
         // Like `zpool create`: enable every feature this libzpool knows
@@ -587,7 +540,65 @@ fn io_err(op: &'static str, e: std::io::Error) -> Error {
     .with_detail(e.to_string())
 }
 
-fn cstr(bytes: &'static [u8]) -> &'static CStr {
+/// The `nvroot` of a vdev tree: a root vdev whose children are the
+/// top-level vdevs built from `vdevs` (what `zpool create` and `zpool add`
+/// pass to the kernel).
+pub(crate) fn vdev_root<P: AsRef<Path>>(
+    op: &'static str,
+    vdevs: &[P],
+    layout: Layout,
+) -> Result<NvList> {
+    if vdevs.is_empty() {
+        return Err(Error::invalid(op, "at least one vdev is needed"));
+    }
+    if layout == Layout::Mirror && vdevs.len() < 2 {
+        return Err(Error::invalid(op, "a mirror needs at least two vdevs"));
+    }
+
+    let leaves = vdevs
+        .iter()
+        .map(|v| leaf_nvlist(op, v.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+
+    let children = match layout {
+        Layout::Stripe => leaves,
+        Layout::Mirror => {
+            let mirror = NvList::new();
+            mirror.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(sys::VDEV_TYPE_MIRROR));
+            mirror.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
+            mirror.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &leaves);
+            vec![mirror]
+        }
+    };
+    let root = NvList::new();
+    root.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(sys::VDEV_TYPE_ROOT));
+    root.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &children);
+
+    Ok(root)
+}
+
+/// A leaf vdev: a file or a block device, by absolute path.
+pub(crate) fn leaf_nvlist(op: &'static str, v: &Path) -> Result<NvList> {
+    if !v.is_absolute() {
+        return Err(Error::invalid(
+            op,
+            format!("vdev path {} is not absolute", v.display()),
+        ));
+    }
+    let md = std::fs::metadata(v).map_err(|e| io_err(op, e))?;
+    let kind = if md.is_file() {
+        sys::VDEV_TYPE_FILE
+    } else {
+        sys::VDEV_TYPE_DISK
+    };
+    let leaf = NvList::new();
+    leaf.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(kind));
+    leaf.add_str(sys::ZPOOL_CONFIG_PATH, &path_cstring(op, v)?);
+    leaf.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
+    Ok(leaf)
+}
+
+pub(crate) fn cstr(bytes: &'static [u8]) -> &'static CStr {
     CStr::from_bytes_with_nul(bytes).expect("bindgen string constants are NUL terminated")
 }
 
@@ -598,7 +609,7 @@ impl NvList {
     pub(crate) fn new() -> Self {
         NvList(unsafe { sys::fnvlist_alloc() })
     }
-    fn add_str(&self, key: &[u8], val: &CStr) {
+    pub(crate) fn add_str(&self, key: &[u8], val: &CStr) {
         self.add_str_ptr(cstr_ptr(key), val)
     }
     fn add_str_ptr(&self, key: *const c_char, val: &CStr) {
@@ -607,7 +618,7 @@ impl NvList {
     fn add_u64(&self, key: &[u8], val: u64) {
         unsafe { sys::fnvlist_add_uint64(self.0, cstr_ptr(key), val) }
     }
-    fn add_nvlist_array(&self, key: &[u8], vals: &[NvList]) {
+    pub(crate) fn add_nvlist_array(&self, key: &[u8], vals: &[NvList]) {
         let ptrs: Vec<*const sys::nvlist_t> = vals.iter().map(|v| v.0 as *const _).collect();
         unsafe {
             sys::fnvlist_add_nvlist_array(self.0, cstr_ptr(key), ptrs.as_ptr(), ptrs.len() as _)

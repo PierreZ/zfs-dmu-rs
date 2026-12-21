@@ -2352,3 +2352,97 @@ fn system_attributes_in_snapshots_and_encrypted_objsets() {
         assert!(b.assign().is_err());
     }
 }
+
+#[test]
+fn attach_offline_replace_detach_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let vdev = |n: &str, size| Pool::create_file_vdev(dir.path().join(n), size).unwrap();
+    let a = vdev("a", VDEV_SIZE);
+    let pool = Pool::create("vdevs-test", std::slice::from_ref(&a)).unwrap();
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let data = noise(3 << 20, 11);
+    let obj = new_object_with(&os, &data, 131072);
+    os.sync();
+
+    // Single vdev: nothing to fall back on.
+    assert_eq!(pool.offline(&a, false).unwrap_err().errno(), 16);
+    assert_eq!(pool.detach(&a).unwrap_err().errno(), 95 /* ENOTSUP */);
+    assert_eq!(
+        pool.attach(dir.path().join("nope"), &a)
+            .unwrap_err()
+            .errno(),
+        2
+    );
+    // Too small to mirror `a`.
+    let small = vdev("small", VDEV_SIZE / 2);
+    assert!(pool.attach(&a, &small).is_err());
+
+    // Attach: a becomes a mirror, b gets a full resilver.
+    let b = vdev("b", VDEV_SIZE);
+    pool.attach(&a, &b).unwrap();
+    // `a` is in use: attaching it again is refused.
+    assert!(pool.attach(&b, &a).is_err());
+    let st = pool.wait_scan();
+    assert_eq!(st.function, "resilver");
+    assert_eq!(st.state, "finished");
+    let tree = pool.vdev_tree().unwrap();
+    assert_eq!(tree.children[0].kind, "mirror");
+    assert_eq!(tree.leaves().len(), 2);
+
+    // Offline b, write, online b: only the missed txgs are resilvered.
+    pool.offline(&b, true).unwrap();
+    assert_eq!(pool.vdev_tree().unwrap().children[0].state, "DEGRADED");
+    // The last online side cannot go.
+    assert_eq!(pool.offline(&a, false).unwrap_err().errno(), 16);
+    let more = noise(1 << 20, 12);
+    let obj2 = new_object_with(&os, &more, 131072);
+    os.sync();
+    assert_eq!(pool.online(&b).unwrap(), "ONLINE");
+    let st = pool.wait_scan();
+    assert_eq!(st.function, "resilver");
+    assert!(st.examined < (3 << 20), "only the new txgs: {st:?}");
+
+    // Replace a by c: c is resilvered, then a is detached automatically.
+    let c = vdev("c", VDEV_SIZE);
+    pool.replace(&a, &c).unwrap();
+    pool.wait_scan();
+    let mut paths = Vec::new();
+    for _ in 0..500 {
+        pool.sync();
+        paths = pool
+            .vdev_tree()
+            .unwrap()
+            .leaves()
+            .iter()
+            .filter_map(|v| v.path.clone())
+            .collect::<Vec<_>>();
+        if paths.len() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert!(!paths.iter().any(|p| p.ends_with("/a")));
+
+    // Detach b: back to a single vdev, c.
+    pool.detach(&b).unwrap();
+    assert_eq!(pool.vdev_tree().unwrap().leaves().len(), 1);
+
+    // Add a second top-level vdev.
+    let d = vdev("d", VDEV_SIZE);
+    pool.add_vdevs(&[&d], zfs_dmu::Layout::Stripe).unwrap();
+    assert_eq!(pool.vdev_tree().unwrap().children.len(), 2);
+    let obj3 = new_object_with(&os, &data, 131072);
+    os.sync();
+
+    for (o, d) in [(obj, &data), (obj2, &more), (obj3, &data)] {
+        assert_eq!(&os.read_vec(o, 0, d.len()).unwrap(), d);
+    }
+    drop(os);
+    pool.export().unwrap();
+    // The new layout is in the labels.
+    let pool = Pool::import("vdevs-test", &[dir.path()]).unwrap();
+    assert_eq!(pool.vdev_tree().unwrap().leaves().len(), 2);
+    pool.destroy().unwrap();
+}

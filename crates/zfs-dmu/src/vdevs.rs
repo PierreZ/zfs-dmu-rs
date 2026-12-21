@@ -1,0 +1,124 @@
+//! Changing a pool's vdevs: `zpool add`, `attach`, `replace`, `detach`,
+//! `offline` and `online`.
+//!
+//! Each leaf vdev keeps a *dirty time log* (DTL): the txgs for which it
+//! missed writes, because it was offline, unreachable, or new. A
+//! *resilver* is a scan that walks the block tree, skipping every block
+//! born outside those txgs (the birth txg in each block pointer makes that
+//! cheap), and rewrites the rest on the vdevs that lack it. Attaching a new
+//! mirror side gives it a DTL covering all of history; bringing a vdev back
+//! online only resilvers what it missed.
+
+use std::path::Path;
+
+use zfs_dmu_sys as sys;
+
+use crate::error::{check, Error, Result};
+use crate::pool::{leaf_nvlist, vdev_root, Layout, NvList, Pool};
+
+impl Pool {
+    /// Add top-level vdevs to the pool (`zpool add`, `spa_vdev_add`):
+    /// `vdevs` each as its own top-level vdev ([`Layout::Stripe`]) or
+    /// together as one new mirror ([`Layout::Mirror`]). New writes are
+    /// spread over every top-level vdev, favouring the emptiest; existing
+    /// data does not move. Top-level vdevs cannot be removed again here.
+    pub fn add_vdevs<P: AsRef<Path>>(&self, vdevs: &[P], layout: Layout) -> Result<()> {
+        const OP: &str = "spa_vdev_add";
+        let root = vdev_root(OP, vdevs, layout)?;
+        check(
+            OP,
+            self.with_spa(|spa| unsafe { sys::spa_vdev_add(spa, root.0, 1) }),
+        )
+    }
+
+    /// Mirror the leaf vdev `existing` onto `new` (`zpool attach`): a
+    /// single vdev becomes a two-way mirror, a mirror gains a side. `new`
+    /// must be at least as large. A resilver copies every block onto it in
+    /// the background ([`Pool::wait_scan`]).
+    pub fn attach(&self, existing: impl AsRef<Path>, new: impl AsRef<Path>) -> Result<()> {
+        self.attach_impl("spa_vdev_attach", existing.as_ref(), new.as_ref(), false)
+    }
+
+    /// Replace the leaf vdev `old` by `new` (`zpool replace`): `new` is
+    /// attached under a temporary `replacing` vdev, resilvered, and `old`
+    /// is detached automatically once the resilver completes.
+    pub fn replace(&self, old: impl AsRef<Path>, new: impl AsRef<Path>) -> Result<()> {
+        self.attach_impl("spa_vdev_attach", old.as_ref(), new.as_ref(), true)
+    }
+
+    fn attach_impl(&self, op: &'static str, old: &Path, new: &Path, replacing: bool) -> Result<()> {
+        let guid = self.leaf_guid(op, old)?;
+        let leaf = leaf_nvlist(op, new)?;
+        let root = NvList::new();
+        root.add_str(
+            sys::ZPOOL_CONFIG_TYPE,
+            crate::pool::cstr(sys::VDEV_TYPE_ROOT),
+        );
+        root.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, std::slice::from_ref(&leaf));
+        check(
+            op,
+            self.with_spa(|spa| unsafe {
+                sys::spa_vdev_attach(spa, guid, root.0, replacing as i32, 0)
+            }),
+        )
+    }
+
+    /// Remove the leaf vdev `path` from its mirror (`zpool detach`). Fails
+    /// if that would leave some data without a copy.
+    pub fn detach(&self, path: impl AsRef<Path>) -> Result<()> {
+        const OP: &str = "spa_vdev_detach";
+        let guid = self.leaf_guid(OP, path.as_ref())?;
+        check(
+            OP,
+            self.with_spa(|spa| unsafe { sys::spa_vdev_detach(spa, guid, 0, 0) }),
+        )
+    }
+
+    /// Take the leaf vdev `path` offline (`zpool offline`, with `-t` when
+    /// `temporary`: it comes back online at the next import). Refused with
+    /// `EBUSY` if some data would become unreachable. Writes keep going to
+    /// the other sides, and the vdev's DTL records the txgs it misses.
+    pub fn offline(&self, path: impl AsRef<Path>, temporary: bool) -> Result<()> {
+        const OP: &str = "vdev_offline";
+        let guid = self.leaf_guid(OP, path.as_ref())?;
+        let flags = if temporary {
+            sys::ZFS_OFFLINE_TEMPORARY as u64
+        } else {
+            0
+        };
+        check(
+            OP,
+            self.with_spa(|spa| unsafe { sys::vdev_offline(spa, guid, flags) }),
+        )
+    }
+
+    /// Bring the leaf vdev `path` back online (`zpool online`). If it
+    /// missed writes, a resilver of just those txgs starts. Returns the
+    /// vdev's new state (`ONLINE`, `DEGRADED`, ...).
+    pub fn online(&self, path: impl AsRef<Path>) -> Result<&'static str> {
+        const OP: &str = "vdev_online";
+        let guid = self.leaf_guid(OP, path.as_ref())?;
+        let mut state: sys::vdev_state_t = 0;
+        check(
+            OP,
+            self.with_spa(|spa| unsafe { sys::vdev_online(spa, guid, 0, &mut state) }),
+        )?;
+        Ok(crate::health::state_name(state as u64))
+    }
+
+    /// GUID of the leaf vdev at `path`.
+    fn leaf_guid(&self, op: &'static str, path: &Path) -> Result<u64> {
+        let abs = std::path::absolute(path)
+            .map_err(|e| Error::from_errno(op, e.raw_os_error().unwrap_or(22)))?;
+        let want = abs.to_string_lossy();
+        let tree = self.vdev_tree()?;
+        tree.leaves()
+            .into_iter()
+            .find(|v| v.path.as_deref() == Some(&*want))
+            .map(|v| v.guid)
+            .ok_or_else(|| {
+                Error::from_errno(op, 2 /* ENOENT */)
+                    .with_detail(format!("no vdev {want} in pool {}", self.name()))
+            })
+    }
+}

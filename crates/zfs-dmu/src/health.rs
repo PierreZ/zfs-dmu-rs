@@ -29,6 +29,8 @@ pub struct VdevStatus {
     pub kind: String,
     /// Path of a leaf vdev.
     pub path: Option<String>,
+    /// The vdev's GUID (unique in the pool).
+    pub guid: u64,
     /// `ONLINE`, `DEGRADED`, `FAULTED`, ...
     pub state: &'static str,
     /// Bytes allocated on this vdev (top-level vdevs only).
@@ -88,7 +90,7 @@ impl ScanStatus {
     }
 }
 
-fn state_name(s: u64) -> &'static str {
+pub(crate) fn state_name(s: u64) -> &'static str {
     match s as sys::vdev_state_t {
         sys::VDEV_STATE_CLOSED => "CLOSED",
         sys::VDEV_STATE_OFFLINE => "OFFLINE",
@@ -116,6 +118,11 @@ unsafe fn vdev_status(nv: *mut sys::nvlist_t) -> VdevStatus {
     let mut st = VdevStatus {
         kind: lookup_str(nv, sys::ZPOOL_CONFIG_TYPE).unwrap_or_default(),
         path: lookup_str(nv, sys::ZPOOL_CONFIG_PATH),
+        guid: {
+            let mut g = 0u64;
+            sys::nvlist_lookup_uint64(nv, key(sys::ZPOOL_CONFIG_GUID), &mut g);
+            g
+        },
         state: "UNKNOWN",
         allocated: 0,
         read_errors: 0,
