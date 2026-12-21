@@ -21,7 +21,8 @@
 //!   ([`Pool::create_encrypted_objset`], [`Pool::load_key`]); dataset properties ([`Pool::set_property`]); send
 //!   streams ([`Pool::send`], [`Pool::receive`]); vdev health and scrubs
 //!   ([`Pool::vdev_tree`], [`Pool::scrub`]); attaching, replacing and adding
-//!   disks ([`Pool::attach`], [`Pool::replace`], [`Pool::add_vdevs`]).
+//!   disks ([`Pool::attach`], [`Pool::replace`], [`Pool::add_vdevs`]); pool
+//!   checkpoints ([`Pool::checkpoint`], [`Pool::import_rewind_to_checkpoint`]).
 //! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
 //!   [`Objset::object_info`], object and ZAP iteration, block tree traversal
 //!   ([`Objset::traverse`]), change detection, the intent log
@@ -76,6 +77,7 @@
 #![warn(missing_docs)]
 
 pub mod blocks;
+mod checkpoint;
 mod crypto;
 mod datasets;
 mod error;
@@ -94,6 +96,7 @@ pub mod zap;
 mod zil;
 
 pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
+pub use checkpoint::CheckpointStatus;
 pub use crypto::{Encryption, WRAPPING_KEY_LEN};
 pub use datasets::Snapshot;
 pub use error::{Error, Result};

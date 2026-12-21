@@ -169,6 +169,26 @@ prints the labels. The [`txg`](../crates/zfs-dmu/examples/txg.rs) example
 kills its process mid-flight and shows that the pool comes back at the last
 uberblock.*
 
+**Checkpoints: a whole-pool undo.** *Example:
+[`checkpoint`](../crates/zfs-dmu/examples/checkpoint.rs), test
+`checkpoint_and_rewind`.* `zpool checkpoint` (`spa_checkpoint`,
+`Pool::checkpoint`) saves the current uberblock in the MOS and stops the
+allocator from reusing any block that uberblock can reach. Frees after the
+checkpoint go to a per-vdev *checkpoint space map* instead of back to the
+free space: in the example, destroying a 16 MiB dataset frees nothing, and
+`spa_checkpoint_get_stats` (`Pool::checkpoint_status`) reports 16 MiB held.
+Importing with `ZFS_IMPORT_CHECKPOINT` (`zpool import
+--rewind-to-checkpoint`, `Pool::import_rewind_to_checkpoint`) loads the
+saved uberblock instead of the newest one, which brings back datasets,
+data, properties and everything else as of the checkpoint, and consumes
+it. `spa_checkpoint_discard` (`Pool::discard_checkpoint`) drops it instead:
+a background task walks the checkpoint space maps and returns their blocks
+to the free space (`Pool::wait_checkpoint_discarded`). Unlike a snapshot,
+a checkpoint covers the pool's own metadata, so while one exists, changes to
+the vdev layout that it could not undo are refused with
+`ZFS_ERR_CHECKPOINT_EXISTS`: attach, detach, split, removal and reguid.
+Adding a top-level vdev is allowed: the rewind simply forgets it.
+
 ## 3. Objects and dnodes
 
 An **object** is identified by a 64-bit number inside an object set. Object
@@ -1015,6 +1035,8 @@ Limits:
 | `spa_vdev_attach` / `spa_vdev_detach` / `spa_vdev_add` | `Pool::attach`, `Pool::replace`, `Pool::detach`, `Pool::add_vdevs` | Leaves addressed by path; resilver via `wait_scan` |
 | `vdev_offline` / `vdev_online` | `Pool::offline`, `Pool::online` | DTLs make the resilver incremental |
 | `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |
+| `spa_checkpoint` / `spa_checkpoint_discard` / `spa_checkpoint_get_stats` | `Pool::checkpoint`, `Pool::discard_checkpoint`, `Pool::checkpoint_status` | Discard is asynchronous: `Pool::wait_checkpoint_discarded` |
+| `spa_import` with `ZFS_IMPORT_CHECKPOINT` | `Pool::import_rewind_to_checkpoint` | Consumes the checkpoint |
 | `metaslab_class_get_alloc`, `ddt_get_pool_dedup_ratio` | `Pool::allocated_bytes`, `Pool::dedup_ratio_percent` | Pool-wide, as of the last synced txg |
 | `zap_create` | `Tx::create_zap` | Needs `hold_new_zap` |
 | `dmu_write` | `Tx::write` | Checked against write holds |
