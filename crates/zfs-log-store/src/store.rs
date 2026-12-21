@@ -90,8 +90,9 @@ pub struct Recovery {
     pub recovered_records: u64,
     /// Bytes of those records, headers included.
     pub recovered_bytes: u64,
-    /// Chunks where an incomplete append was found after the last valid
-    /// record, and erased.
+    /// Chunks where something was found after the last valid record, and
+    /// erased: an append cut short, or appends that follow a missing one.
+    /// None of them was synced.
     pub torn_chunks: u64,
     /// Chunks that could not be recovered because a block is unreadable, see
     /// [`ChunkInfo::frozen`].
@@ -388,23 +389,24 @@ impl<'pool> ChunkStore<'pool> {
         };
         let tail = scan.pos();
         let mut unreadable = matches!(last, Step::Unreadable);
+        // Whatever follows the last valid record was appended, but never
+        // synced: an append that was cut short, or one that is whole while
+        // the append before it is missing. Nothing in `zil_commit` promises
+        // that appends of two transaction groups are logged in order, until
+        // a sync covers both. Rot is not in this case, since ZFS checksums
+        // every block: it makes a block unreadable.
         let mut torn = false;
         if let Step::Garbage = last {
-            // Whatever follows the last valid record is an append that was
-            // cut short. Appends are replayed in order from their first
-            // byte, so there is nothing further if there is nothing here.
-            let mut next = [0u8; HEADER_LEN];
-            match self.os.read(object, tail, &mut next) {
+            match self.anything_in(object, tail..written) {
                 Err(e) if is_damage(&e) => unreadable = true,
-                r => {
-                    r?;
-                    torn = next != [0; HEADER_LEN];
-                }
+                r => torn = r?,
             }
         }
-        // Never erase anything if there is a valid record after it: this is
-        // not a torn append then, but damage.
-        if unreadable || (torn && scan.resync(&self.os, self.block_size())?) {
+        // The exception is a gap that the replay left by skipping a write
+        // next to an unreadable block. What is after it may be synced.
+        let gap =
+            torn && done.skipped_log_records > 0 && scan.resync(&self.os, self.block_size())?;
+        if unreadable || gap {
             let mut end = tail;
             let mut more = !unreadable || scan.resync(&self.os, self.block_size())?;
             while more {
@@ -453,6 +455,21 @@ impl<'pool> ChunkStore<'pool> {
         tx.write_bonus(object, &meta.encode())?;
         tx.commit();
         Ok((Chunk::new(object, meta), true))
+    }
+
+    /// Is there anything but zeroes in a range of an object?
+    fn anything_in(&self, object: u64, range: Range<u64>) -> Result<bool, zfs_dmu::Error> {
+        let mut buf = vec![0; (range.end - range.start).min(1 << 20) as usize];
+        let mut at = range.start;
+        while at < range.end {
+            let n = (range.end - at).min(buf.len() as u64) as usize;
+            self.os.read(object, at, &mut buf[..n])?;
+            if buf[..n].iter().any(|&b| b != 0) {
+                return Ok(true);
+            }
+            at += n as u64;
+        }
+        Ok(false)
     }
 
     fn block_size(&self) -> u64 {
@@ -778,7 +795,11 @@ impl<'pool> ChunkStore<'pool> {
         }
         if chunk.frozen() {
             // Do what opening the store could not.
-            let (new, _) = self.recover_chunk(id, chunk.object, &mut Recovery::default())?;
+            let mut done = Recovery {
+                skipped_log_records: self.recovery.skipped_log_records,
+                ..Recovery::default()
+            };
+            let (new, _) = self.recover_chunk(id, chunk.object, &mut done)?;
             let meta = new.meta();
             chunk.records.store(meta.records, Ordering::Release);
             chunk.len.store(meta.len, Ordering::Release);
@@ -851,6 +872,12 @@ impl<'pool> ChunkStore<'pool> {
                 .unwrap_or_else(PoisonError::into_inner);
             if *deleted {
                 return Err(Error::NoChunk(id));
+            }
+            // The log copies the data of large appends from the object when
+            // it is written. Once that data is freed it copies zeroes, and a
+            // crash that brings the chunk back would bring them too.
+            if chunk.durable.load(Ordering::Acquire) < chunk.len.load(Ordering::Acquire) {
+                self.os.commit_log()?;
             }
             let name = key(id);
             let mut tx = self.os.tx();

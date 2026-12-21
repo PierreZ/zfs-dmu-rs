@@ -66,7 +66,8 @@ chunk is written again by each transaction group that appends to it.
   Concurrent callers share them.
 - **Create**, **seal**: wait for a transaction group, a few milliseconds.
   Both are rare, and creations can be done ahead.
-- **Delete**: moves the chunk to the trash ZAP in one transaction, frees the
+- **Delete**: writes the log if the chunk has unsynced appends (section 5),
+  moves the chunk to the trash ZAP in one transaction, frees the
   data in as many as it takes, then frees the object and its trash entry
   together. `open` finishes a deletion that was interrupted.
 
@@ -74,10 +75,9 @@ Two rules keep recovery correct:
 
 1. **A chunk is on disk before its first append.** The intent log replays
    writes, not object creations.
-2. **Every append is logged**, even if nobody ever calls `sync`. The log
-   replays in order, so what it adds to a chunk is always a prefix of what
-   was appended. If some appends skipped the log, the replay would leave
-   gaps.
+2. **Every append is logged**, even if nobody ever calls `sync`. If some
+   appends skipped the log, the replay would leave gaps before records that
+   were synced.
 
 ## 5. Recovery
 
@@ -93,11 +93,23 @@ it says:
 ```
 
 `open` walks the records from the checkpointed length while they are valid,
-erases an append that was cut short, and saves the new length. (OpenZFS
-replays a large write only once all the pieces of its log record are there, so
-a partial append is not expected; erasing it costs nothing.) The work is
-proportional to what was written since the last transaction group, not to the
-size of the chunk. Sealed chunks need no scan.
+erases whatever comes next, and saves the new length. The work is proportional
+to what was written since the last transaction group, not to the size of the
+chunk. Sealed chunks need no scan.
+
+What comes next is usually nothing. `open` still expects a **valid record
+after a gap**, because nothing in `zil_commit` promises that two unsynced
+appends of different transaction groups are logged in order. No promise is
+broken then, since a `sync` that covers the second append covers the first one
+too. But the orphan must go: left on the disk, it would show up again behind a
+later append that ends where it starts.
+
+Deleting a chunk needs care for the same reason. The log copies large appends
+(over 7.6 KB) from the object *when the log is written*, not when they are
+appended. If the deletion has freed the data by then, the log gets zeroes, and
+a crash that undoes the deletion brings back a chunk with a hole in its
+unsynced end. So `delete` writes the log first if the chunk has unsynced
+appends.
 
 What the caller can rely on after a crash:
 

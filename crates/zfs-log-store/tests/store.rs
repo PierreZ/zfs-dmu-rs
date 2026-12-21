@@ -337,6 +337,51 @@ fn recovery_keeps_whole_records_and_erases_torn_ones() {
     }
 }
 
+/// The intent log can have an append without the one before it, when neither
+/// was synced. What follows the gap must go: left on the disk, it would show
+/// up again after a later append that ends where it starts.
+#[test]
+fn recovery_erases_what_follows_a_gap() {
+    let (_dir, pool) = fresh_pool("gap");
+    let store = ChunkStore::create(&pool, "s", small()).unwrap();
+    let c = store.create_chunk().unwrap();
+    let object = store.info(c).unwrap().object;
+    let at_a = store.append(c, b"synced").unwrap();
+    store.objset().sync();
+    let bonus = store.objset().read_bonus(object).unwrap();
+    let missing = Rng::new(4).bytes(30_000);
+    let at_missing = store.append(c, &missing).unwrap();
+    let at_c = store.append(c, b"orphan").unwrap();
+    let end = store.info(c).unwrap().len;
+    let orphan = store.read_raw(c, at_c..end).unwrap();
+    drop(store);
+
+    let os = pool.open_objset("s").unwrap();
+    os.free_long_range(object, at_missing, u64::MAX - at_missing)
+        .unwrap();
+    raw_write(&os, object, at_c, &orphan);
+    let mut tx = os.tx();
+    tx.hold_bonus(object);
+    let mut tx = tx.assign().unwrap();
+    tx.write_bonus(object, &bonus).unwrap();
+    tx.commit();
+    drop(os);
+
+    let store = ChunkStore::open(&pool, "s").unwrap();
+    let want = Recovery {
+        torn_chunks: 1,
+        ..Recovery::default()
+    };
+    assert_eq!(store.recovery(), &want);
+    assert_eq!(all(&store, c), [(at_a, b"synced".to_vec())]);
+    // An append as long as the missing one ends where the orphan was.
+    let other = vec![7; missing.len()];
+    assert_eq!(store.append(c, &other).unwrap(), at_missing);
+    let rest = store.objset().read_vec(object, at_c, 10_000).unwrap();
+    assert!(rest.iter().all(|&x| x == 0));
+    assert_eq!(all(&store, c).len(), 2);
+}
+
 #[test]
 fn corruption_is_an_error_not_data() {
     let (_dir, pool) = fresh_pool("corrupt");
@@ -706,14 +751,22 @@ fn freeze_payload(c: ChunkId, i: u64) -> Vec<u8> {
     Rng::new(c.0 << 8 | i).bytes(5000)
 }
 
-/// Leaves two chunks with synced records that are only in the intent log,
-/// and damages the block that the first of them continue.
+/// Two large appends, whose data the log copies when it is written, and a small
+/// one, which it copies at once.
+fn delete_payload(c: ChunkId, i: u64) -> Vec<u8> {
+    Rng::new(c.0 << 8 | i).bytes(if i == 18 { 50 } else { 20_000 })
+}
+
+/// Leaves two chunks with synced records that are only in the intent log.
+/// Then, in mode "rot", damages the block that the first of them continue, and
+/// in mode "delete", deletes the first chunk.
 #[test]
 #[ignore]
 fn freeze_child() {
     let Ok(dir) = std::env::var("ZFS_LOG_STORE_FREEZE") else {
         return;
     };
+    let mode = std::env::var("ZFS_LOG_STORE_MODE").unwrap();
     let path = Pool::create_file_vdev(format!("{dir}/vdev0"), VDEV_SIZE).unwrap();
     let pool = Pool::create(FREEZE_POOL, &[&path]).unwrap();
     let store = ChunkStore::create(&pool, "s", small()).unwrap();
@@ -733,31 +786,39 @@ fn freeze_child() {
             store.sync(c).unwrap();
         }
     }
-    if std::env::var("ZFS_LOG_STORE_ROT").is_ok() {
+    if mode == "delete" {
+        // None of these are synced when the deletion starts.
+        for i in 16..19 {
+            store.append(ids[0], &delete_payload(ids[0], i)).unwrap();
+        }
+        store.delete(ids[0]).unwrap();
+        store.append(ids[1], b"last").unwrap();
+        store.sync(ids[1]).unwrap();
+    }
+    if mode == "rot" {
         let vdev = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         vdev.write_all_at(&[0xde; 512], tail).unwrap();
     }
     std::process::abort();
 }
 
-fn frozen_pool(rot: bool) -> (TempDir, Pool) {
+fn frozen_pool(mode: &str) -> (TempDir, Pool) {
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(std::env::current_exe().unwrap());
-    child
+    let status = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "freeze_child", "--nocapture"])
         .env("ZFS_LOG_STORE_FREEZE", dir.path())
+        .env("ZFS_LOG_STORE_MODE", mode)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if rot {
-        child.env("ZFS_LOG_STORE_ROT", "1");
-    }
-    assert!(!child.status().unwrap().success(), "the child aborts");
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "the child aborts");
     let pool = Pool::import(FREEZE_POOL, &[dir.path()]).unwrap();
     (dir, pool)
 }
 
 /// The pool is frozen, so everything here really comes from the intent log.
-/// One test for both cases: they use the same pool name.
+/// One test for all cases: they use the same pool name.
 #[test]
 fn frozen_pool_recovers_from_the_log_alone() {
     let expected = |c| (0..16).map(|i| freeze_payload(c, i)).collect::<Vec<_>>();
@@ -765,7 +826,7 @@ fn frozen_pool_recovers_from_the_log_alone() {
         let records = all(store, c).into_iter();
         records.map(|(_, p)| p).collect::<Vec<_>>()
     };
-    let (_dir, pool) = frozen_pool(false);
+    let (_dir, pool) = frozen_pool("");
     let store = ChunkStore::open(&pool, "s").unwrap();
     let r = store.recovery();
     assert_eq!((r.recovered_chunks, r.recovered_records), (2, 12), "{r:?}");
@@ -780,7 +841,7 @@ fn frozen_pool_recovers_from_the_log_alone() {
     pool.destroy().unwrap();
 
     // Again, but the replay runs into a rotted block.
-    let (_dir, pool) = frozen_pool(true);
+    let (_dir, pool) = frozen_pool("rot");
     let store = ChunkStore::open(&pool, "s").unwrap();
     let r = store.recovery().clone();
     assert!(r.skipped_log_records >= 1, "{r:?}");
@@ -816,6 +877,18 @@ fn frozen_pool_recovers_from_the_log_alone() {
     let store = ChunkStore::open(&pool, "s").unwrap();
     assert_eq!(store.recovery(), &Recovery::default());
     assert_eq!(all(&store, c).len(), 17);
+    drop(store);
+    pool.destroy().unwrap();
+
+    // Again, but the crash undoes a deletion: the chunk is back, whole, even
+    // the appends that were not synced when it was deleted.
+    let (_dir, pool) = frozen_pool("delete");
+    let store = ChunkStore::open(&pool, "s").unwrap();
+    assert_eq!(store.recovery().torn_chunks, 0, "{:?}", store.recovery());
+    let mut whole = expected(c);
+    whole.extend((16..19).map(|i| delete_payload(c, i)));
+    assert!(payloads(&store, c) == whole);
+    assert_eq!(payloads(&store, ids[1]).last().unwrap(), b"last");
     drop(store);
     pool.destroy().unwrap();
 }
