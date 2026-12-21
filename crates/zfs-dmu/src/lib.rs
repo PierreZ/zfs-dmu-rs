@@ -32,6 +32,7 @@
 //!   [`Tx::modify_block`]), free, update ZAPs, bonus buffers and system
 //!   attributes ([`Tx::sa_update`]), commit.
 //! * [`blocks`]: decoded block pointers. [`zap`]: ZAP entries.
+//!   [`tunables`]: write throttle and txg tunables.
 //! * [`sys`]: the raw libzpool bindings, for everything else.
 //!
 //! # Example
@@ -85,6 +86,7 @@ mod props;
 mod runtime;
 mod sa;
 mod send;
+pub mod tunables;
 mod tx;
 mod types;
 mod vdevs;

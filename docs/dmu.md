@@ -478,6 +478,15 @@ the first modification:
   to the speed of the disks instead of hitting a wall. At the limit it blocks.
   With `DMU_TX_NOWAIT` it returns `ERESTART` instead, and the caller retries
   later. That is `TxBuilder::try_assign`.
+  *Example: [`throttle`](../crates/zfs-dmu/examples/throttle.rs)* writes
+  256 MiB three times, with the default limit, 32 MiB and 4 MiB
+  (`zfs_dmu::tunables::set_dirty_data_max`), and prints how long each
+  `dmu_tx_assign` waited. With the default, the writer runs ahead at memory
+  speed and then stalls for tens of milliseconds at once while a big txg
+  syncs. With 32 MiB, the delays are spread over many sub-millisecond waits,
+  txgs are smaller, and throughput is the best of the three. With 4 MiB, the
+  throttle chokes the writer into hundreds of tiny txgs, each paying the
+  fixed cost of a sync.
 - **Consistency of the accounting.** A modification outside the declared holds
   breaks the space estimate. Debug builds of ZFS `VERIFY` this and panic. The
   Rust `Tx` checks every operation against the holds and returns `EINVAL`
@@ -1015,6 +1024,7 @@ Limits:
 | `zap_add` / `zap_update` / `zap_remove` | `Tx::zap_add_u64`, `zap_update_*`, `zap_remove` | Checked against ZAP holds |
 | `zap_lookup` / `zap_length` / `zap_count` / `zap_cursor_*` | `Objset::zap_lookup_*`, `zap_value_info`, `zap_count`, `zap_entries` | |
 | `dmu_tx_callback_register` | `Tx::on_commit` | Runs on a sync thread |
+| `zfs_dirty_data_max`, `zfs_delay_*`, `zfs_txg_timeout` | `zfs_dmu::tunables` | Process-wide, like module parameters |
 | `dmu_tx_commit` | `Tx::commit`, `Tx::commit_sync`, `Drop for Tx` | An assigned tx always commits |
 | `zil_open` + `zil_replay` / `zil_close` | `Pool::open_objset` / `Drop for Objset` | Replays `TX_WRITE` records; `Objset::replayed_records` |
 | `zil_itx_create` + `zil_itx_assign` | `Tx::write_logged` | `WR_COPIED` or `WR_NEED_COPY` |

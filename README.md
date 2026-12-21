@@ -59,6 +59,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`replicate`](crates/zfs-dmu/examples/replicate.rs) | `zfs send \| zfs receive` between two pools: full and incremental streams, decoded record by record |
 | [`dbufs`](crates/zfs-dmu/examples/dbufs.rs) | Borrowing and modifying dbufs in place (`dmu_buf_hold`, `dmu_buf_will_dirty`), and what "dirty" means |
 | [`zil`](crates/zfs-dmu/examples/zil.rs) | The intent log: `fsync`-style durability in a fraction of a txg sync, then a crash and its replay |
+| [`throttle`](crates/zfs-dmu/examples/throttle.rs) | The write throttle: `dmu_tx_assign` waits and txg sizes under three `zfs_dirty_data_max` settings |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen
