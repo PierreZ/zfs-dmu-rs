@@ -63,6 +63,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -304,4 +313,13 @@ version = "0.9.0"
 dependencies = [
  "bindgen",
  "pkg-config",
+]
+
+[[package]]
+name = "zfs-log-store"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "tempfile",
+ "zfs-dmu",
 ]

@@ -1,0 +1,140 @@
+# An append-only log store on the DMU
+
+[`crates/zfs-log-store`](../crates/zfs-log-store) stores append-only *chunks*
+in a ZFS objset.
+
+```sh
+nix run .#logstore
+```
+
+## 1. Scope
+
+This is the storage engine of one machine, the lowest layer of a log system.
+Naming logs, replicating them and splitting them into chunks belong to the
+layers above. The engine offers few operations: create a chunk, append to it,
+make it durable, read any record, seal it, delete it as a whole. Nothing is
+overwritten.
+
+## 2. Principles
+
+- **Records are self-contained.** Each one carries its length and a CRC that
+  also covers the chunk id and the offset. One intent log write makes data
+  and metadata durable together.
+- **Every transaction group is a checkpoint.** The length, record count and
+  sealed flag of a chunk are in its bonus buffer, changed in the same
+  transaction as the data.
+- **Recovery is checkpoint, then scan.** Replay the intent log, then walk the
+  records from the checkpointed length.
+- **Chunk metadata lives in memory**, loaded by `open`.
+- **Chunks can be created ahead**, with `create_chunks(n)`, so that moving to
+  a new chunk does not wait for the disk.
+- **ZFS does the rest**: allocation, caching, block checksums, compression,
+  mirrors and RAID-Z.
+
+The DMU already checksums every block, so the CRCs are not there to detect a
+bad disk. They are there **to find where the chunk ends after a crash**.
+
+**The main cost is a double write.** A synced append is written to the intent
+log at once, then to its final place with the transaction group. ZFS can
+avoid that for large writes (`WR_INDIRECT` log records, which point to the
+data block), but `zfs-dmu` does not support it yet. A log vdev (SLOG) moves
+the first write elsewhere.
+
+## 3. Layout
+
+```text
+root ZAP (object 1)
+ ├─ log-store-format, chunk-capacity, block-size, next-chunk
+ ├─ chunks ─▶ ZAP: chunk id ─▶ object
+ └─ trash  ─▶ ZAP: chunk id ─▶ object being freed
+
+chunk object
+ ├─ bonus buffer: id, length, records, sealed         (32 bytes)
+ └─ data: | magic | length | crc32 | payload | magic | length | ...
+```
+
+Records are packed, without padding: the DMU accepts writes of any
+size at any offset. The price is that the last, partly filled block of a
+chunk is written again by each transaction group that appends to it.
+
+## 4. Operations
+
+- **Append**: one transaction writes the records at the end of the object,
+  updates the bonus buffer, and logs the data (`Tx::write_logged`). Readers
+  see it at once. It is *not durable yet*.
+- **Sync**: `zil_commit`. It returns when the log blocks are on disk.
+  Concurrent callers share them.
+- **Create**, **seal**: wait for a transaction group, a few milliseconds.
+  Both are rare, and creations can be done ahead.
+- **Delete**: moves the chunk to the trash ZAP in one transaction, frees the
+  data in as many as it takes, then frees the object and its trash entry
+  together. `open` finishes a deletion that was interrupted.
+
+Two rules keep recovery correct:
+
+1. **A chunk is on disk before its first append.** The intent log replays
+   writes, not object creations.
+2. **Every append is logged**, even if nobody ever calls `sync`. The log
+   replays in order, so what it adds to a chunk is always a prefix of what
+   was appended. If some appends skipped the log, the replay would leave
+   gaps.
+
+## 5. Recovery
+
+The intent log only contains data. After its replay, the bonus buffer is as
+old as the last transaction group, and the object may hold more records than
+it says:
+
+```text
+        length in the bonus buffer            real end
+                  ▼                              ▼
+| rec | rec | rec | rec | rec | rec | rec | rec  | torn | 0 0 0 ...
+└── last txg ─────┘└── replayed from the log ────┘
+```
+
+`open` walks the records from the checkpointed length while they are valid,
+erases an append that was cut short, and saves the new length. The work is
+proportional to what was written since the last transaction group, not to the
+size of the chunk. Sealed chunks need no scan.
+
+What the caller can rely on after a crash:
+
+- every record appended before a successful `sync` of its chunk is there;
+- other records may be there, always as a prefix of what was appended;
+- a deleted chunk may be back, whole, if the crash came within the few
+  seconds before its transaction group reached the disk.
+
+This is tested by killing a process (`SIGKILL`) that appends, syncs, seals
+and deletes from four threads, eight times on the same pool, and checking
+every promise it made (`every_synced_record_survives_kill`). Removing the
+`zil_commit` from `sync` makes the test fail. **It does not cover power
+loss**: after a kill, the page cache under the file vdev is still there.
+
+## 6. Numbers
+
+From `nix run .#logstore`, on a file-backed pool in a small cloud VM. Take the
+ratios, not the values: two runs differ by about a third.
+
+| 4 KiB append, one writer | p50 | p99 |
+|---|---|---|
+| Durable, waiting for the transaction group | 6.2 ms | 9.9 ms |
+| Durable, `ChunkStore::sync` | 0.54 ms | 1.6 ms |
+| Not durable yet | 0.02 ms | 0.11 ms |
+
+| Writers, one chunk each | Durable appends per second |
+|---|---|
+| 1 | 1 056 |
+| 4 | 4 045 |
+| 16 | 8 008 |
+
+## 7. Limits, and where to go next
+
+- `zfs-dmu` copies the data of an append under a lock of the whole objset
+  (`Objset::buf_lock`), so appends to different chunks only overlap outside
+  of that copy.
+- `open` reads the metadata of every chunk, one object at a time.
+- `sync=disabled` on the dataset turns `sync` into a no-op.
+- Next, roughly by value: `WR_INDIRECT` log records to write large appends
+  once; a stream layer (a named, durable sequence of chunks, which the
+  example keeps in memory only); a power-loss test that drops unflushed
+  writes under the vdev.

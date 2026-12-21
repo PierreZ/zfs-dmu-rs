@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zfs-dmu-sys", "crates/zfs-dmu"]
+members = ["crates/zfs-dmu-sys", "crates/zfs-dmu", "crates/zfs-log-store"]
 
 [workspace.package]
 authors = ["Pierre Zemb <contact@pierrezemb.fr>"]

@@ -1,0 +1,18 @@
+[package]
+name = "zfs-log-store"
+version = "0.1.0"
+description = "Append-only chunk store on the ZFS DMU, with durable appends and crash recovery"
+publish = false
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crc32fast = "1"
+zfs-dmu = { version = "0.2.0", path = "../zfs-dmu" }
+
+[dev-dependencies]
+tempfile = "3"
