@@ -55,6 +55,16 @@ impl ObjectType {
     pub const ZAP_ENC_METADATA: Self = Self(sys::DMU_OTN_ZAP_ENC_METADATA);
     /// Type of the root ZAP of an encrypted objset.
     pub const ENC_ROOT_ZAP: Self = Self::ZAP_ENC_METADATA;
+    /// Bonus type of objects whose bonus buffer holds system attributes
+    /// (see [`Objset::sa_setup`](crate::Objset::sa_setup)).
+    pub const SA: Self = Self(sys::DMU_OT_SA);
+    /// The SA master node: a ZAP that points to the attribute registry and
+    /// the layout table. Managed by libzpool.
+    pub const SA_MASTER_NODE: Self = Self(sys::DMU_OT_SA_MASTER_NODE);
+    /// The SA attribute registry (name -> number, length, byteswap).
+    pub const SA_ATTR_REGISTRATION: Self = Self(sys::DMU_OT_SA_ATTR_REGISTRATION);
+    /// The SA layout table (layout number -> list of attributes).
+    pub const SA_ATTR_LAYOUTS: Self = Self(sys::DMU_OT_SA_ATTR_LAYOUTS);
 
     /// Is this one of the "new style" self-describing types?
     pub fn is_new_style(self) -> bool {
@@ -94,8 +104,24 @@ impl ObjectType {
                     | sys::DMU_OT_ZAP_OTHER
                     | sys::DMU_OT_ERROR_LOG
                     | sys::DMU_OT_POOL_PROPS
+                    | sys::DMU_OT_SA_MASTER_NODE
+                    | sys::DMU_OT_SA_ATTR_REGISTRATION
+                    | sys::DMU_OT_SA_ATTR_LAYOUTS
             )
         }
+    }
+
+    /// Is this one of the ZAPs the SA code keeps for itself (master node,
+    /// registry, layouts)? libzpool trusts their contents blindly (a bad
+    /// layout name is a `VERIFY` failure), so the safe API never lets them
+    /// be modified or freed directly.
+    pub fn is_sa_internal(self) -> bool {
+        matches!(
+            self.0,
+            sys::DMU_OT_SA_MASTER_NODE
+                | sys::DMU_OT_SA_ATTR_REGISTRATION
+                | sys::DMU_OT_SA_ATTR_LAYOUTS
+        )
     }
 
     /// Is this a metadata type (as opposed to user data)?
@@ -153,7 +179,10 @@ impl fmt::Debug for ObjectType {
             Self(0x0b) => "OBJSET",
             Self(0x0e) => "DSL_DATASET",
             Self(0x25) => "USERGROUP_USED",
-            Self(0x2c) => "SA",
+            Self::SA => "SA",
+            Self::SA_MASTER_NODE => "SA_MASTER_NODE",
+            Self::SA_ATTR_REGISTRATION => "SA_ATTR_REGISTRATION",
+            Self::SA_ATTR_LAYOUTS => "SA_ATTR_LAYOUTS",
             _ => return write!(f, "ObjectType({:#x})", self.0),
         };
         f.write_str(name)

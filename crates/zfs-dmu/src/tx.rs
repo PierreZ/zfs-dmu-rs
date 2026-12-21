@@ -27,7 +27,9 @@ use zfs_dmu_sys as sys;
 
 use crate::error::{check, Error, Result};
 use crate::objset::{tag_ptr, zap_key, Objset};
+use crate::sa::{SaAttr, SaAttrDef, SA_MASTER_KEY};
 use crate::types::ObjectType;
+use crate::ROOT_ZAP;
 
 /// "Until the end of the object", for [`TxBuilder::hold_free`] and
 /// [`Tx::free_range`].
@@ -83,6 +85,7 @@ enum Hold {
         target: Target,
         add: bool,
     },
+    Sa(Target),
 }
 
 #[derive(Clone, Copy)]
@@ -110,6 +113,31 @@ pub(crate) fn check_object(op: &'static str, object: u64) -> Result<()> {
     }
 }
 
+fn check_block_size(op: &'static str, block_size: u32) -> Result<()> {
+    if !block_size.is_power_of_two()
+        || !(sys::SPA_MINBLOCKSIZE..=sys::SPA_MAXBLOCKSIZE).contains(&block_size)
+    {
+        return Err(Error::invalid(
+            op,
+            format!("invalid block size {block_size}"),
+        ));
+    }
+    Ok(())
+}
+
+/// The root ZAP entry that points to the SA master node is libzpool's to
+/// trust: pointing it elsewhere, or removing it while SA objects exist,
+/// leaves objects whose layouts cannot be found (a VERIFY failure).
+fn check_sa_master_key(op: &'static str, zap: u64, name: &str) -> Result<()> {
+    if zap == ROOT_ZAP && name == SA_MASTER_KEY {
+        return Err(Error::invalid(
+            op,
+            format!("{SA_MASTER_KEY} in the root ZAP is managed by Objset::sa_setup"),
+        ));
+    }
+    Ok(())
+}
+
 fn covers(h_off: u64, h_len: u64, off: u64, len: u64) -> bool {
     let h_end = if h_len == OBJECT_END {
         u64::MAX
@@ -134,6 +162,7 @@ pub struct TxBuilder<'os> {
     holds: Vec<Hold>,
     new_objects: u32,
     new_zaps: u32,
+    new_sa_objects: u32,
     error: Option<Error>,
     netfree: bool,
 }
@@ -147,6 +176,7 @@ impl<'os> TxBuilder<'os> {
             holds: Vec::new(),
             new_objects: 0,
             new_zaps: 0,
+            new_sa_objects: 0,
             error: None,
             netfree: false,
         }
@@ -160,6 +190,15 @@ impl<'os> TxBuilder<'os> {
         let info = self.os.object_info(object).map_err(|e| {
             Error::from_errno(op, e.errno()).with_detail(format!("object {object}"))
         })?;
+        if info.object_type.is_sa_internal() {
+            return Err(Error::invalid(
+                op,
+                format!(
+                    "object {object} is a {:?}, managed by libzpool's SA code",
+                    info.object_type
+                ),
+            ));
+        }
         let zap = info.object_type.is_zap();
         match kind {
             Kind::Zap if !zap => Err(Error::invalid(
@@ -337,6 +376,47 @@ impl<'os> TxBuilder<'os> {
         self
     }
 
+    /// Declare a change of the system attributes of an existing `object`
+    /// (`dmu_tx_hold_sa`, allowing the attributes to grow into a spill
+    /// block). Needs [`Objset::sa_setup`] first.
+    pub fn hold_sa(&mut self, object: u64) -> &mut Self {
+        const OP: &str = "dmu_tx_hold_sa";
+        if let Err(e) = self.check_existing(OP, object, Kind::Data) {
+            self.fail(e);
+            return self;
+        }
+        let tx = self.tx.as_ptr();
+        // dmu_tx_hold_sa only uses the handle during the call.
+        let r = self.os.with_sa_handle(OP, object, |hdl| {
+            unsafe { sys::dmu_tx_hold_sa(tx, hdl as *mut sys::sa_handle, 1) };
+            Ok(())
+        });
+        match r {
+            Ok(()) => self.holds.push(Hold::Sa(Target::Existing(object))),
+            Err(e) => self.fail(e),
+        }
+        self
+    }
+
+    /// Reserve the creation of one object with system attributes
+    /// (`dmu_tx_hold_sa_create`). Each [`Tx::create_sa_object`] consumes
+    /// one reservation; the attributes of the new objects can then be
+    /// changed in the same transaction. Needs [`Objset::sa_setup`] first.
+    pub fn hold_new_sa_object(&mut self) -> &mut Self {
+        const OP: &str = "dmu_tx_hold_sa_create";
+        // dmu_tx_hold_sa_create dereferences the objset's SA state.
+        if let Err(e) = self.os.with_sa_table(OP, |_| Ok(())) {
+            self.fail(e);
+            return self;
+        }
+        // Any size past the old bonus length also reserves the spill block,
+        // so attributes of any size fit.
+        unsafe { sys::dmu_tx_hold_sa_create(self.tx.as_ptr(), crate::sa::SA_BONUS_LEN + 1) };
+        self.holds.push(Hold::Sa(Target::New));
+        self.new_sa_objects += 1;
+        self
+    }
+
     /// Mark the transaction as one that frees more space than it uses
     /// (`dmu_tx_mark_netfree`), so it can be assigned even when the pool is
     /// almost full. Only do this for transactions that only free.
@@ -405,6 +485,7 @@ impl<'os> TxBuilder<'os> {
             holds: unsafe { ptr::read(&me.holds) },
             new_objects_left: me.new_objects,
             new_zaps_left: me.new_zaps,
+            new_sa_objects_left: me.new_sa_objects,
             created: Vec::new(),
             created_zaps: Vec::new(),
             freed: Vec::new(),
@@ -429,6 +510,7 @@ pub struct Tx<'os> {
     holds: Vec<Hold>,
     new_objects_left: u32,
     new_zaps_left: u32,
+    new_sa_objects_left: u32,
     created: Vec<u64>,
     created_zaps: Vec<u64>,
     freed: Vec<u64>,
@@ -537,14 +619,7 @@ impl<'os> Tx<'os> {
                 format!("{ty:?} is a ZAP type: use Tx::create_zap"),
             ));
         }
-        if !block_size.is_power_of_two()
-            || !(sys::SPA_MINBLOCKSIZE..=sys::SPA_MAXBLOCKSIZE).contains(&block_size)
-        {
-            return Err(Error::invalid(
-                OP,
-                format!("invalid block size {block_size}"),
-            ));
-        }
+        check_block_size(OP, block_size)?;
         if !dnode_size.is_power_of_two() || !(512..=MAX_DNODE_SIZE).contains(&dnode_size) {
             return Err(Error::invalid(
                 OP,
@@ -605,6 +680,12 @@ impl<'os> Tx<'os> {
         const OP: &str = "zap_create";
         if !ty.is_zap() {
             return Err(Error::invalid(OP, format!("{ty:?} is not a ZAP type")));
+        }
+        if ty.is_sa_internal() {
+            return Err(Error::invalid(
+                OP,
+                format!("{ty:?} objects are created by libzpool's SA code"),
+            ));
         }
         self.check_encrypted_type(OP, ty)?;
         self.take_new_zap(OP)?;
@@ -686,7 +767,16 @@ impl<'os> Tx<'os> {
         self.require(OP, ok, || format!("bonus of object {object}"))?;
         // The object's bonus length, not the dbuf size: for large dnodes
         // the bonus dbuf covers the whole dnode tail.
-        let len = self.os.object_info(object)?.bonus_size as usize;
+        let info = self.os.object_info(object)?;
+        if info.bonus_type == ObjectType::SA {
+            // A raw write would break the SA header, which libzpool then
+            // parses with VERIFYs.
+            return Err(Error::invalid(
+                OP,
+                format!("object {object} holds system attributes: use Tx::sa_update"),
+            ));
+        }
+        let len = info.bonus_size as usize;
         let tag = 0u8;
         let mut db = ptr::null_mut();
         check(OP, unsafe {
@@ -858,6 +948,7 @@ impl<'os> Tx<'os> {
         update: bool,
     ) -> Result<()> {
         let key = zap_key(op, name)?;
+        check_sa_master_key(op, zap, name)?;
         self.require(op, self.zap_declared(zap, true), || {
             format!("adding to ZAP {zap}")
         })?;
@@ -958,11 +1049,242 @@ impl<'os> Tx<'os> {
     /// Remove `name` from the ZAP `zap`. Fails with `ENOENT` if it is absent.
     pub fn zap_remove(&mut self, zap: u64, name: &str) -> Result<()> {
         let key = zap_key("zap_remove", name)?;
+        check_sa_master_key("zap_remove", zap, name)?;
         self.require("zap_remove", self.zap_declared(zap, false), || {
             format!("removing from ZAP {zap}")
         })?;
         check("zap_remove", unsafe {
             sys::zap_remove(self.os.raw(), zap, key.as_ptr(), self.tx.as_ptr())
+        })
+    }
+
+    fn take_new_sa_object(&mut self, op: &'static str) -> Result<()> {
+        if self.new_sa_objects_left == 0 {
+            return Err(Error::invalid(
+                op,
+                "no new SA object reserved (TxBuilder::hold_new_sa_object)",
+            ));
+        }
+        self.new_sa_objects_left -= 1;
+        Ok(())
+    }
+
+    fn sa_declared(&self, object: u64) -> bool {
+        self.holds
+            .iter()
+            .any(|h| matches!(*h, Hold::Sa(t) if self.target_ok(object, t)))
+    }
+
+    /// Create the SA master node, its registry and layout ZAPs, and link it
+    /// from the root ZAP. Used by `Objset::sa_setup`, with three
+    /// `hold_new_zap` and a hold on the root ZAP.
+    ///
+    /// libzpool reads the bonus buffer of a brand new SA object (all zeroes,
+    /// which it maps to layout 1, "empty") before the first attributes are
+    /// written, and ASSERTs that this layout exists. It numbers new layouts
+    /// by counting the known ones, and only registers layouts 0 (legacy
+    /// znode) and 1 (empty) for ZPL objsets, in memory. For ours, the
+    /// layout table is created here with an empty layout 0 and 1, which
+    /// `sa_setup` then loads like any other: real layouts start at 2.
+    ///
+    /// The registry is created up front too, with `defs` registered as
+    /// attributes 0, 1, 2...: `dmu_tx_hold_sa*` only hold the master node
+    /// (to link a new registry into it) when the layout table does not
+    /// exist yet, so a registry created later would modify the master node
+    /// without a hold, a VERIFY failure. And `sa_setup` refuses an empty
+    /// registry.
+    pub(crate) fn sa_create_master(&mut self, defs: &[SaAttrDef]) -> Result<u64> {
+        const OP: &str = "zap_create";
+        self.require(OP, self.zap_declared(ROOT_ZAP, true), || {
+            "adding to the root ZAP".into()
+        })?;
+        if self.new_zaps_left < 3 {
+            return Err(Error::invalid(OP, "three new ZAPs must be reserved"));
+        }
+        self.new_zaps_left -= 3;
+        let os = self.os.raw();
+        let tx = self.tx.as_ptr();
+        let create = |ty: ObjectType| unsafe { sys::zap_create(os, ty.0, sys::DMU_OT_NONE, 0, tx) };
+        let master = create(ObjectType::SA_MASTER_NODE);
+        let layouts = create(ObjectType::SA_ATTR_LAYOUTS);
+        let registry = create(ObjectType::SA_ATTR_REGISTRATION);
+        self.created.extend([master, layouts, registry]);
+        self.created_zaps.extend([master, layouts, registry]);
+        let add = |zap: u64, name: &str, int_size: c_int, num: u64, val: *const c_void| {
+            let key = zap_key("zap_add", name)?;
+            check("zap_add", unsafe {
+                sys::zap_add(os, zap, key.as_ptr(), int_size, num, val, tx)
+            })
+        };
+        let empty: [u16; 0] = [];
+        add(layouts, "0", 2, 0, empty.as_ptr() as *const c_void)?;
+        add(layouts, "1", 2, 0, empty.as_ptr() as *const c_void)?;
+        add(
+            master,
+            "LAYOUTS",
+            8,
+            1,
+            &layouts as *const u64 as *const c_void,
+        )?;
+        add(
+            master,
+            "REGISTRY",
+            8,
+            1,
+            &registry as *const u64 as *const c_void,
+        )?;
+        for (i, d) in defs.iter().enumerate() {
+            let v = crate::sa::encode_registration(i as u16, d);
+            add(registry, &d.name, 8, 1, &v as *const u64 as *const c_void)?;
+        }
+        add(
+            ROOT_ZAP,
+            SA_MASTER_KEY,
+            8,
+            1,
+            &master as *const u64 as *const c_void,
+        )?;
+        Ok(master)
+    }
+
+    /// Allocate a new object of type `ty` whose bonus buffer holds system
+    /// attributes, initialized with `attrs` (at least one). Needs
+    /// [`TxBuilder::hold_new_sa_object`]. Returns its object number.
+    pub fn create_sa_object(
+        &mut self,
+        ty: ObjectType,
+        block_size: u32,
+        attrs: &[(SaAttr, &[u8])],
+    ) -> Result<u64> {
+        const OP: &str = "sa_replace_all_by_template";
+        ty.validate_alloc(OP)?;
+        self.check_encrypted_type(OP, ty)?;
+        if ty.is_zap() {
+            return Err(Error::invalid(
+                OP,
+                format!("{ty:?} is a ZAP type: use Tx::create_zap"),
+            ));
+        }
+        check_block_size(OP, block_size)?;
+        if attrs.is_empty() {
+            // An SA bonus buffer without a header is not valid, and
+            // libzpool would parse it with VERIFYs.
+            return Err(Error::invalid(
+                OP,
+                "an SA object needs at least one attribute",
+            ));
+        }
+        let nums = self.os.with_sa_table(OP, |t| {
+            let mut nums = Vec::with_capacity(attrs.len());
+            for (i, (a, v)) in attrs.iter().enumerate() {
+                if attrs[..i].iter().any(|(b, _)| b == a) {
+                    return Err(Error::invalid(
+                        OP,
+                        format!("attribute #{} given twice", a.0),
+                    ));
+                }
+                nums.push(t.check_value(OP, *a, v.len())?);
+            }
+            Ok(nums)
+        })?;
+        crate::sa::check_total(OP, attrs.iter().map(|(_, v)| v.len()))?;
+        self.take_new_sa_object(OP)?;
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let obj = unsafe {
+            sys::dmu_object_alloc(
+                self.os.raw(),
+                ty.0,
+                block_size as c_int,
+                ObjectType::SA.0,
+                crate::sa::SA_BONUS_LEN,
+                self.tx.as_ptr(),
+            )
+        };
+        self.created.push(obj);
+        let tx = self.tx.as_ptr();
+        self.os.with_sa_handle(OP, obj, |hdl| {
+            let mut bulk: Vec<sys::sa_bulk_attr_t> = attrs
+                .iter()
+                .zip(&nums)
+                .map(|((_, v), &num)| sys::sa_bulk_attr_t {
+                    sa_data: v.as_ptr() as *mut c_void,
+                    sa_data_func: None,
+                    sa_length: v.len() as u16,
+                    sa_attr: num,
+                    sa_addr: ptr::null_mut(),
+                    sa_buftype: 0,
+                    sa_size: 0,
+                })
+                .collect();
+            check(OP, unsafe {
+                sys::sa_replace_all_by_template(hdl, bulk.as_mut_ptr(), bulk.len() as c_int, tx)
+            })
+        })?;
+        Ok(obj)
+    }
+
+    /// Set (add or replace) the system attribute `attr` of `object`. Needs
+    /// [`TxBuilder::hold_sa`] (or `hold_new_sa_object` for an object created
+    /// in this transaction).
+    pub fn sa_update(&mut self, object: u64, attr: SaAttr, value: &[u8]) -> Result<()> {
+        const OP: &str = "sa_update";
+        let (num, nums) = self.os.with_sa_table(OP, |t| {
+            Ok((t.check_value(OP, attr, value.len())?, t.nums.clone()))
+        })?;
+        self.require(OP, self.sa_declared(object), || {
+            format!("system attributes of object {object}")
+        })?;
+        let tx = self.tx.as_ptr();
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.os.with_sa_handle(OP, object, |hdl| {
+            let present = unsafe { crate::sa::present_sizes(hdl, &nums)? };
+            crate::sa::check_total(
+                OP,
+                present
+                    .iter()
+                    .filter(|(n, _)| *n != num)
+                    .map(|&(_, s)| s)
+                    .chain(std::iter::once(value.len())),
+            )?;
+            check(OP, unsafe {
+                sys::sa_update(
+                    hdl,
+                    num,
+                    value.as_ptr() as *mut c_void,
+                    value.len() as u32,
+                    tx,
+                )
+            })
+        })
+    }
+
+    /// Remove the system attribute `attr` from `object`. Fails with
+    /// `ENOENT` if the object does not have it, and with `EINVAL` if it is
+    /// the object's last attribute. Needs [`TxBuilder::hold_sa`].
+    pub fn sa_remove(&mut self, object: u64, attr: SaAttr) -> Result<()> {
+        const OP: &str = "sa_remove";
+        let (num, nums) = self
+            .os
+            .with_sa_table(OP, |t| Ok((t.get(OP, attr)?.1, t.nums.clone())))?;
+        self.require(OP, self.sa_declared(object), || {
+            format!("system attributes of object {object}")
+        })?;
+        let tx = self.tx.as_ptr();
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        self.os.with_sa_handle(OP, object, |hdl| {
+            let present = unsafe { crate::sa::present_sizes(hdl, &nums)? };
+            // Removing a missing attribute breaks an ASSERT in
+            // sa_modify_attrs (it counts one attribute less than it finds).
+            if !present.iter().any(|&(n, _)| n == num) {
+                return Err(Error::from_errno(OP, 2 /* ENOENT */));
+            }
+            if present.len() == 1 {
+                return Err(Error::invalid(
+                    OP,
+                    format!("it is the last attribute of object {object}"),
+                ));
+            }
+            check(OP, unsafe { sys::sa_remove(hdl, num, tx) })
         })
     }
 

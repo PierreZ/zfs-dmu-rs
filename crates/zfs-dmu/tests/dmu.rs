@@ -1613,7 +1613,12 @@ fn random_api_misuse_never_aborts() {
     let (_dir, pool) = fresh_pool("misuse");
     pool.create_objset("os").unwrap();
     let os = pool.open_objset("os").unwrap();
-    let mut known: Vec<u64> = vec![ROOT_ZAP];
+    let sa = os.sa_setup(&sa_defs()).unwrap();
+    let master = os.zap_lookup_u64(ROOT_ZAP, zfs_dmu::SA_MASTER_KEY).unwrap();
+    let layouts = os.zap_lookup_u64(master, "LAYOUTS").unwrap();
+    let mut known: Vec<u64> = vec![ROOT_ZAP, master, layouts];
+    let sa_value =
+        |rng: &mut Rng| vec![5u8; [0, 1, 7, 8, 16, 300, 5000, 70_000][rng.below(8) as usize]];
     let types = [
         ObjectType::UINT8_DATA,
         ObjectType::UINT64_METADATA,
@@ -1668,7 +1673,7 @@ fn random_api_misuse_never_aborts() {
                     pick_len(&mut rng),
                 )
             };
-            let kind = rng.below(8);
+            let kind = rng.below(10);
             if std::env::var_os("FUZZ_LOG").is_some() {
                 let info = os.object_info(o).ok().map(|i| {
                     (
@@ -1706,6 +1711,12 @@ fn random_api_misuse_never_aborts() {
                 }
                 6 => {
                     b.hold_new_object_write(off, len);
+                }
+                7 => {
+                    b.hold_sa(o);
+                }
+                8 => {
+                    b.hold_new_sa_object();
                 }
                 _ => {
                     b.mark_netfree();
@@ -1746,7 +1757,7 @@ fn random_api_misuse_never_aborts() {
                 });
                 eprintln!("op on {o} off {off} len {flen} info {info:?}");
             }
-            let r = match rng.below(13) {
+            let r = match rng.below(16) {
                 0 => tx
                     .create_object_with(
                         types[rng.below(types.len() as u64) as usize],
@@ -1767,6 +1778,21 @@ fn random_api_misuse_never_aborts() {
                 9 => tx.zap_update_u64s(o, &pick_name(&mut rng), &vec![2; len % 2000]),
                 10 => tx.zap_update_bytes(o, &pick_name(&mut rng), &vec![3; len % 9000]),
                 11 => tx.zap_remove(o, &pick_name(&mut rng)),
+                13 => {
+                    let attrs: Vec<(zfs_dmu::SaAttr, Vec<u8>)> = (0..rng.below(4))
+                        .map(|_| (sa[rng.below(4) as usize], sa_value(&mut rng)))
+                        .collect();
+                    let refs: Vec<(zfs_dmu::SaAttr, &[u8])> =
+                        attrs.iter().map(|(a, v)| (*a, v.as_slice())).collect();
+                    tx.create_sa_object(
+                        types[rng.below(types.len() as u64) as usize],
+                        [512, 4096, 3000][rng.below(3) as usize],
+                        &refs,
+                    )
+                    .map(|n| known.push(n))
+                }
+                14 => tx.sa_update(o, sa[rng.below(4) as usize], &sa_value(&mut rng)),
+                15 => tx.sa_remove(o, sa[rng.below(4) as usize]),
                 _ => tx.zap_update_u64(o, &pick_name(&mut rng), 4),
             };
             ops += 1;
@@ -1791,6 +1817,7 @@ fn random_api_misuse_never_aborts() {
         let _ = os.read_bonus(o);
         let _ = os.zap_lookup_u64(o, &pick_name(&mut rng));
         let _ = os.with_block(o, pick_off(&mut rng), |_, b| b.len());
+        let _ = os.sa_attrs(o);
         let _ = os.next_data(o, pick_off(&mut rng));
         if rng.below(20) == 0 {
             os.sync();
@@ -2000,4 +2027,328 @@ fn long_frees_and_destroy_object() {
     // Guards: reserved numbers, ZAP ranges.
     assert!(os.destroy_object(0).is_err());
     assert!(os.free_long_range(ROOT_ZAP, 0, 10).is_err());
+}
+
+fn sa_defs() -> Vec<zfs_dmu::SaAttrDef> {
+    use zfs_dmu::{SaAttrDef, SaByteswap};
+    vec![
+        SaAttrDef::fixed("mode", 8, SaByteswap::U64),
+        SaAttrDef::fixed("times", 16, SaByteswap::U64),
+        SaAttrDef::variable("name", SaByteswap::U8),
+        SaAttrDef::variable("xattr", SaByteswap::U8),
+    ]
+}
+
+#[test]
+fn system_attributes() {
+    let (dir, pool) = fresh_pool("sa");
+    let name = pool.name().to_owned();
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+
+    // Nothing works before sa_setup.
+    {
+        let mut b = os.tx();
+        b.hold_new_sa_object();
+        assert_eq!(b.assign().unwrap_err().errno(), 22);
+    }
+    assert!(os.sa_setup(&[]).is_err());
+    let a = os.sa_setup(&sa_defs()).unwrap();
+    let (mode, times, fname, xattr) = (a[0], a[1], a[2], a[3]);
+    assert_eq!(os.sa_attr("name").unwrap(), fname);
+    assert_eq!(os.sa_attr("nope").unwrap_err().errno(), 2);
+    // Same list again: fine. Another list: refused.
+    os.sa_setup(&sa_defs()).unwrap();
+    assert_eq!(os.sa_setup(&sa_defs()[..2]).unwrap_err().errno(), 22);
+    let master = os.zap_lookup_u64(ROOT_ZAP, zfs_dmu::SA_MASTER_KEY).unwrap();
+    assert_eq!(
+        os.object_info(master).unwrap().object_type,
+        ObjectType::SA_MASTER_NODE
+    );
+
+    let mut b = os.tx();
+    b.hold_new_sa_object()
+        .hold_new_sa_object()
+        .hold_zap(ROOT_ZAP, true, Some("file"));
+    let mut tx = b.assign().unwrap();
+    // Validation happens before anything is allocated.
+    assert!(tx
+        .create_sa_object(ObjectType::PLAIN_FILE_CONTENTS, 4096, &[])
+        .is_err());
+    assert!(tx
+        .create_sa_object(ObjectType::PLAIN_FILE_CONTENTS, 4096, &[(mode, &[0u8; 4])])
+        .is_err());
+    assert!(tx
+        .create_sa_object(
+            ObjectType::PLAIN_FILE_CONTENTS,
+            4096,
+            &[(mode, &[0u8; 8]), (mode, &[0u8; 8])]
+        )
+        .is_err());
+    let file = tx
+        .create_sa_object(
+            ObjectType::PLAIN_FILE_CONTENTS,
+            4096,
+            &[(mode, &0o100644u64.to_le_bytes()), (fname, b"hello.txt")],
+        )
+        .unwrap();
+    // The new object can be changed in the same transaction.
+    tx.sa_update(file, times, &[1u8; 16]).unwrap();
+    tx.zap_add_u64(ROOT_ZAP, "file", file).unwrap();
+    // Only two reservations... one is left, then none.
+    tx.create_sa_object(ObjectType::PLAIN_FILE_CONTENTS, 4096, &[(mode, &[0; 8])])
+        .unwrap();
+    assert!(tx
+        .create_sa_object(ObjectType::PLAIN_FILE_CONTENTS, 4096, &[(mode, &[0; 8])])
+        .is_err());
+    tx.commit_sync();
+
+    let info = os.object_info(file).unwrap();
+    assert_eq!(info.bonus_type, ObjectType::SA);
+    assert_eq!(os.sa_lookup(file, fname).unwrap(), b"hello.txt");
+    assert_eq!(os.sa_lookup(file, times).unwrap(), [1u8; 16]);
+    assert_eq!(os.sa_lookup(file, xattr).unwrap_err().errno(), 2);
+    assert_eq!(os.sa_attrs(file).unwrap().len(), 3);
+
+    // Undeclared changes are refused.
+    {
+        let mut tx = os.tx().assign().unwrap();
+        assert_eq!(tx.sa_update(file, mode, &[0; 8]).unwrap_err().errno(), 22);
+        assert_eq!(tx.sa_remove(file, fname).unwrap_err().errno(), 22);
+    }
+
+    // Grow past the bonus buffer into a spill block, then shrink back.
+    let big = noise(20_000, 7);
+    let mut b = os.tx();
+    b.hold_sa(file);
+    let mut tx = b.assign().unwrap();
+    tx.sa_update(file, xattr, &big).unwrap();
+    assert_eq!(tx.sa_update(file, mode, &[0; 7]).unwrap_err().errno(), 22);
+    assert_eq!(
+        tx.sa_update(file, xattr, &vec![0; zfs_dmu::SA_MAX_ATTR_LEN + 1])
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    tx.commit_sync();
+    assert_eq!(os.sa_lookup(file, xattr).unwrap(), big);
+    assert_eq!(os.sa_lookup(file, fname).unwrap(), b"hello.txt");
+
+    let mut b = os.tx();
+    b.hold_sa(file);
+    let mut tx = b.assign().unwrap();
+    tx.sa_update(file, fname, b"renamed.txt").unwrap();
+    tx.sa_remove(file, xattr).unwrap();
+    assert_eq!(tx.sa_remove(file, xattr).unwrap_err().errno(), 2);
+    tx.sa_remove(file, times).unwrap();
+    tx.sa_remove(file, fname).unwrap();
+    // The last attribute stays.
+    assert_eq!(tx.sa_remove(file, mode).unwrap_err().errno(), 22);
+    tx.commit_sync();
+    assert_eq!(os.sa_attrs(file).unwrap().len(), 1);
+
+    // libzpool's SA bookkeeping cannot be reached by the raw calls.
+    {
+        let mut b = os.tx();
+        b.hold_bonus(file).hold_zap(ROOT_ZAP, true, None);
+        let mut tx = b.assign().unwrap();
+        assert_eq!(tx.write_bonus(file, b"oops").unwrap_err().errno(), 22);
+        assert_eq!(
+            tx.zap_update_u64(ROOT_ZAP, zfs_dmu::SA_MASTER_KEY, 1)
+                .unwrap_err()
+                .errno(),
+            22
+        );
+        assert_eq!(
+            tx.zap_remove(ROOT_ZAP, zfs_dmu::SA_MASTER_KEY)
+                .unwrap_err()
+                .errno(),
+            22
+        );
+    }
+    {
+        let mut b = os.tx();
+        b.hold_zap(master, true, None);
+        assert_eq!(b.assign().unwrap_err().errno(), 22);
+        let mut b = os.tx();
+        b.hold_free(master, 0, OBJECT_END);
+        assert_eq!(b.assign().unwrap_err().errno(), 22);
+        assert_eq!(os.destroy_object(master).unwrap_err().errno(), 22);
+        let mut b = os.tx();
+        b.hold_new_zap();
+        let mut tx = b.assign().unwrap();
+        assert!(tx.create_zap(ObjectType::SA_ATTR_LAYOUTS).is_err());
+    }
+    // SA calls on a non-SA object fail cleanly.
+    {
+        let plain = new_object_with(&os, b"data", 512);
+        assert_eq!(os.sa_lookup(plain, mode).unwrap_err().errno(), 22);
+        let mut b = os.tx();
+        b.hold_sa(plain);
+        assert_eq!(b.assign().unwrap_err().errno(), 22);
+    }
+    // Close to the limit fits (in a spill block); past it is refused.
+    {
+        let mut b = os.tx();
+        b.hold_new_sa_object().hold_new_sa_object();
+        let mut tx = b.assign().unwrap();
+        let v = noise(60_000, 3);
+        let w = vec![0u8; 62_000];
+        assert!(tx
+            .create_sa_object(
+                ObjectType::PLAIN_FILE_CONTENTS,
+                4096,
+                &[(fname, &w), (xattr, &w)]
+            )
+            .is_err());
+        let full = tx
+            .create_sa_object(
+                ObjectType::PLAIN_FILE_CONTENTS,
+                4096,
+                &[(fname, &v), (xattr, &v)],
+            )
+            .unwrap();
+        tx.commit_sync();
+        assert_eq!(os.sa_lookup(full, xattr).unwrap(), v);
+        let mut b = os.tx();
+        b.hold_sa(full);
+        let mut tx = b.assign().unwrap();
+        assert_eq!(
+            tx.sa_update(full, xattr, &[0; 63_000]).unwrap_err().errno(),
+            22
+        );
+        tx.sa_update(full, mode, &[9; 8]).unwrap();
+    }
+    drop(os);
+    pool.export().unwrap();
+
+    // The registry is on disk now; the attributes survive an import.
+    let pool = Pool::import(&name, &[dir.path()]).unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let a = os.sa_setup(&sa_defs()).unwrap();
+    assert_eq!(os.sa_lookup(file, a[0]).unwrap(), 0o100644u64.to_le_bytes());
+    drop(os);
+    pool.destroy().unwrap();
+}
+
+#[test]
+fn system_attributes_against_model() {
+    use std::collections::BTreeMap;
+    let (_dir, pool) = fresh_pool("sa-model");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let attrs = os.sa_setup(&sa_defs()).unwrap();
+    let mut rng = Rng(seed());
+    let mut model: BTreeMap<u64, BTreeMap<usize, Vec<u8>>> = BTreeMap::new();
+    let value = |rng: &mut Rng, i: usize| -> Vec<u8> {
+        let len = match i {
+            0 => 8,
+            1 => 16,
+            _ => [0, 1, 7, 100, 300, 1000, 5000][rng.below(7) as usize],
+        };
+        noise(len, rng.next())
+    };
+    for _ in 0..400 {
+        let objs: Vec<u64> = model.keys().copied().collect();
+        if objs.is_empty() || rng.below(5) == 0 {
+            let i = rng.below(4) as usize;
+            let v = value(&mut rng, i);
+            let mut b = os.tx();
+            b.hold_new_sa_object();
+            let mut tx = b.assign().unwrap();
+            let obj = tx
+                .create_sa_object(ObjectType::UINT8_DATA, 4096, &[(attrs[i], &v)])
+                .unwrap();
+            tx.commit();
+            model.insert(obj, BTreeMap::from([(i, v)]));
+            continue;
+        }
+        let obj = objs[rng.below(objs.len() as u64) as usize];
+        let i = rng.below(4) as usize;
+        let mut b = os.tx();
+        b.hold_sa(obj);
+        let mut tx = b.assign().unwrap();
+        let m = model.get_mut(&obj).unwrap();
+        if rng.below(3) == 0 {
+            let r = tx.sa_remove(obj, attrs[i]);
+            match (m.contains_key(&i), m.len()) {
+                (false, _) => assert_eq!(r.unwrap_err().errno(), 2),
+                (true, 1) => assert_eq!(r.unwrap_err().errno(), 22),
+                (true, _) => {
+                    r.unwrap();
+                    m.remove(&i);
+                }
+            }
+        } else {
+            let v = value(&mut rng, i);
+            tx.sa_update(obj, attrs[i], &v).unwrap();
+            m.insert(i, v);
+        }
+        tx.commit();
+        if rng.below(20) == 0 {
+            os.sync();
+        }
+    }
+    os.sync();
+    for (obj, m) in &model {
+        let got: BTreeMap<usize, Vec<u8>> = os
+            .sa_attrs(*obj)
+            .unwrap()
+            .into_iter()
+            .map(|(a, v)| (a.index(), v))
+            .collect();
+        assert_eq!(&got, m, "object {obj}");
+    }
+}
+
+#[test]
+fn system_attributes_in_snapshots_and_encrypted_objsets() {
+    let (_dir, pool) = fresh_pool("sa-snap");
+    let key = [3u8; zfs_dmu::WRAPPING_KEY_LEN];
+    pool.create_objset("plain").unwrap();
+    pool.create_encrypted_objset("vault", zfs_dmu::Encryption::Aes256Gcm, &key)
+        .unwrap();
+    assert!(ObjectType::SA.is_encrypted());
+    for (name, ty) in [
+        ("plain", ObjectType::UINT8_DATA),
+        ("vault", ObjectType::UINT8_ENC_DATA),
+    ] {
+        let os = pool.open_objset(name).unwrap();
+        let a = os.sa_setup(&sa_defs()).unwrap();
+        let mut b = os.tx();
+        b.hold_new_sa_object().hold_zap(ROOT_ZAP, true, Some("obj"));
+        let mut tx = b.assign().unwrap();
+        if os.is_encrypted() {
+            // The data type still has to be an encrypting one.
+            assert!(tx
+                .create_sa_object(ObjectType::UINT8_DATA, 4096, &[(a[2], b"x")])
+                .is_err());
+        }
+        let big = noise(3000, 1);
+        let obj = tx
+            .create_sa_object(ty, 4096, &[(a[2], b"before"), (a[3], &big)])
+            .unwrap();
+        tx.zap_add_u64(ROOT_ZAP, "obj", obj).unwrap();
+        tx.commit_sync();
+        drop(os);
+        pool.snapshot(name, "s").unwrap();
+
+        let os = pool.open_objset(name).unwrap();
+        let a = os.sa_setup(&sa_defs()).unwrap();
+        let mut b = os.tx();
+        b.hold_sa(obj);
+        let mut tx = b.assign().unwrap();
+        tx.sa_update(obj, a[2], b"after").unwrap();
+        tx.commit_sync();
+        assert_eq!(os.sa_lookup(obj, a[2]).unwrap(), b"after");
+
+        // A snapshot is a read-only objset: lookups work, holds do not.
+        let snap = pool.open_objset_readonly(&format!("{name}@s")).unwrap();
+        let sa = snap.sa_setup(&sa_defs()).unwrap();
+        assert_eq!(snap.sa_lookup(obj, sa[2]).unwrap(), b"before");
+        assert_eq!(snap.sa_lookup(obj, sa[3]).unwrap(), big);
+        let mut b = snap.tx();
+        b.hold_sa(obj);
+        assert!(b.assign().is_err());
+    }
 }

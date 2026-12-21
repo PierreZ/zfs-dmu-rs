@@ -24,10 +24,12 @@
 //! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
 //!   [`Objset::object_info`], object and ZAP iteration, block tree traversal
 //!   ([`Objset::traverse`]), change detection, the intent log
-//!   ([`Objset::commit_log`]).
+//!   ([`Objset::commit_log`]), system attributes ([`Objset::sa_setup`],
+//!   [`Objset::sa_lookup`]).
 //! * [`TxBuilder`] then [`Tx`]: declare holds, assign, then create objects
 //!   and ZAPs, write ([`Tx::write`], [`Tx::write_logged`],
-//!   [`Tx::modify_block`]), free, update ZAPs and bonus buffers, commit.
+//!   [`Tx::modify_block`]), free, update ZAPs, bonus buffers and system
+//!   attributes ([`Tx::sa_update`]), commit.
 //! * [`blocks`]: decoded block pointers. [`zap`]: ZAP entries.
 //! * [`sys`]: the raw libzpool bindings, for everything else.
 //!
@@ -80,6 +82,7 @@ mod objset;
 mod pool;
 mod props;
 mod runtime;
+mod sa;
 mod send;
 mod tx;
 mod types;
@@ -95,6 +98,7 @@ pub use objset::{DatasetInfo, Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
 pub use props::SETTABLE_PROPERTIES;
 pub use runtime::init;
+pub use sa::{SaAttr, SaAttrDef, SaByteswap, SA_MASTER_KEY, SA_MAX_ATTR_LEN, SA_MAX_TOTAL_LEN};
 pub use tx::{
     max_bonus_len, Tx, TxBuilder, DEFAULT_BLOCK_SIZE, MAX_ACCESS, MAX_ASSIGN_WAITS, MAX_BONUS_LEN,
     MAX_DNODE_SIZE, MAX_OBJECT, OBJECT_END,
