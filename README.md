@@ -12,9 +12,10 @@ allocate objects, write them in transactions, build ZAPs, take snapshots and
 export the pool. No kernel module and no root are needed, and the pools are
 ordinary ZFS pools that `zdb` (and `zpool import -d`) can read.
 
-**New to the DMU? Read [docs/dmu.md](docs/dmu.md)**: the stack, dnodes, object
-sets, dbufs, transactions and txgs, copy-on-write, the ZAP, libzpool, and how
-each maps to this API.
+**New to the DMU? Read [docs/dmu.md](docs/dmu.md)**: the stack, block pointers
+and self-healing, dnodes, object sets and properties, dbufs, transactions and
+txgs, copy-on-write, snapshots, clones and send streams, the ZAP, libzpool,
+and how each maps to this API.
 
 This is an experimentation playground, not a published crate.
 
@@ -52,6 +53,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`dnodes`](crates/zfs-dmu/examples/dnodes.rs) | Large dnodes: per-object metadata in the bonus buffer instead of a data block, and what it buys |
 | [`selfheal`](crates/zfs-dmu/examples/selfheal.rs) | Corrupt vdev files behind ZFS's back: mirror reads self-heal, a scrub repairs the rest, `copies=1` versus `copies=2` |
 | [`replicate`](crates/zfs-dmu/examples/replicate.rs) | `zfs send \| zfs receive` between two pools: full and incremental streams, decoded record by record |
+| [`dbufs`](crates/zfs-dmu/examples/dbufs.rs) | Borrowing and modifying dbufs in place (`dmu_buf_hold`, `dmu_buf_will_dirty`), and what "dirty" means |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen
@@ -81,9 +83,13 @@ let obj = os.zap_lookup_u64(ROOT_ZAP, "greeting")?;
 assert_eq!(os.read_vec(obj, 0, 5)?, b"hello");
 ```
 
-Also available: bonus buffers, frees and holes, `object_info`, object
-iteration, ZAP iteration, snapshots, import and export, mirrors, commit
-callbacks, and the raw bindings as `zfs_dmu::sys` for everything else.
+Also available: bonus buffers and large dnodes, frees and holes,
+`object_info`, object and ZAP iteration, zero-copy block access, commit
+callbacks, snapshots, clones and promote, block tree traversal (block
+pointers, DVAs, birth txgs), incremental change detection, `zfs send` /
+`zfs receive` streams, dataset properties (compression, checksum, copies,
+dedup), scrubs and vdev error counters, import and export, mirrors, and the
+raw bindings as `zfs_dmu::sys` for everything else.
 
 ## Layout
 

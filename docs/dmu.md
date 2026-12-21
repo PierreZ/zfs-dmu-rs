@@ -303,6 +303,31 @@ the same cached block.
 - `dmu_buf_will_dirty(db, tx)` must be called before modifying a held buffer
   in place. That is how `Tx::write_bonus` updates the bonus buffer.
 
+*Example: [`dbufs`](../crates/zfs-dmu/examples/dbufs.rs).*
+`Objset::with_block(object, offset, |block_offset, bytes| ..)` is
+`dmu_buf_hold`: the closure borrows the dbuf's bytes, with no copy.
+`Tx::modify_block(object, offset, |block_offset, bytes| ..)` is
+`dmu_buf_hold` + `dmu_buf_will_dirty`: the closure changes the block in
+place, in the transaction. It needs a write hold over the whole block. The
+example shows three things:
+
+- Getting a block's bytes by borrowing is several times faster than copying
+  them out. Crunching every byte is another matter: there the copy is cheap
+  compared to the work.
+- Changing a counter in place saves a lookup and two copies per transaction,
+  but the transaction itself costs more than both.
+- Dirty data is what readers see. A block modified in the open txg reads
+  back modified right away, long before it is on disk. The DMU has no
+  isolation between transactions: consumers serialize with their own locks,
+  as the ZPL does with range locks. A snapshot has its own dbufs and still
+  reads the old block.
+
+In C nothing stops a writer from changing a block while another thread reads
+it. In Rust a borrowed `&[u8]` must not change underneath, so each `Objset`
+has a lock: writes to object data (`write`, `modify_block`, `free_range`,
+`free_object`) take it exclusively, and `with_block` takes it shared. ZAP
+objects are refused by both, because the ZAP code has its own locking.
+
 The ARC evicts clean buffers under memory pressure, using its adaptive mix of
 recency and frequency. Dirty data cannot be evicted until it has synced, and
 the write throttle (next section) bounds how much of it can accumulate.
@@ -748,6 +773,8 @@ Limits:
 | `dmu_tx_callback_register` | `Tx::on_commit` | Runs on a sync thread |
 | `dmu_tx_commit` | `Tx::commit`, `Tx::commit_sync`, `Drop for Tx` | An assigned tx always commits |
 | `dmu_read` | `Objset::read`, `read_vec` | Holes read as zeroes |
+| `dmu_buf_hold` / `dmu_buf_rele` | `Objset::with_block(obj, off, f)` | Borrow a block, zero copy |
+| `dmu_buf_hold` + `dmu_buf_will_dirty` | `Tx::modify_block(obj, off, f)` | Modify in place; hold must cover the block |
 | `dmu_object_info` | `Objset::object_info` → `ObjectInfo` | |
 | `dmu_object_next` | `Objset::objects()`, `objects_changed_since(txg)` | On-disk state: sync first |
 | `dmu_offset_next` | `Objset::next_data`, `next_hole` | `SEEK_DATA` / `SEEK_HOLE`; no dirty data |
