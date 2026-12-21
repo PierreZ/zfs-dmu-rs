@@ -2998,3 +2998,84 @@ fn per_object_block_size_checksum_and_compression() {
     assert_eq!(bps[1].checksum.name(), "sha256");
     assert_eq!(Checksum::from_name("nope"), None);
 }
+
+#[test]
+fn raidz_survives_lost_disks_and_expands() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let disks: Vec<_> = (0..4)
+        .map(|i| Pool::create_file_vdev(dir.path().join(format!("d{i}")), VDEV_SIZE).unwrap())
+        .collect();
+    assert_eq!(
+        Pool::create_with_layout("rz-bad", &disks[..2], zfs_dmu::Layout::Raidz { parity: 2 })
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    assert_eq!(
+        Pool::create_with_layout("rz-bad", &disks, zfs_dmu::Layout::Raidz { parity: 4 })
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    let pool =
+        Pool::create_with_layout("rz-test", &disks, zfs_dmu::Layout::Raidz { parity: 2 }).unwrap();
+    let tree = pool.vdev_tree().unwrap();
+    assert_eq!(tree.children.len(), 1);
+    assert_eq!(tree.children[0].kind, "raidz");
+    assert_eq!(tree.children[0].children.len(), 4);
+    pool.create_objset("os").unwrap();
+    pool.set_property("os", "compression", "off").unwrap();
+    let data = noise(8 << 20, 4);
+    let obj = new_object_with(&pool.open_objset("os").unwrap(), &data, 131072);
+    pool.export().unwrap();
+
+    // Wipe two whole disks (between the front and back labels).
+    for d in &disks[..2] {
+        let f = std::fs::OpenOptions::new().write(true).open(d).unwrap();
+        let junk = vec![0x5a; 1 << 20];
+        let mut off = 4 << 20;
+        while off + (1 << 20) <= VDEV_SIZE - (1 << 20) {
+            f.write_at(&junk, off).unwrap();
+            off += 1 << 20;
+        }
+    }
+    let pool = Pool::import("rz-test", &[dir.path()]).unwrap();
+    assert_eq!(
+        pool.open_objset("os")
+            .unwrap()
+            .read_vec(obj, 0, data.len())
+            .unwrap(),
+        data
+    );
+    pool.scrub().unwrap();
+    let scan = pool.wait_scan();
+    assert_eq!(scan.errors, 0);
+    assert!(pool
+        .vdev_tree()
+        .unwrap()
+        .walk()
+        .iter()
+        .any(|v| v.checksum_errors > 0));
+
+    // Expansion: a fifth disk.
+    assert!(pool.raidz_expansion().is_none());
+    let e = Pool::create_file_vdev(dir.path().join("d4"), VDEV_SIZE).unwrap();
+    let before = pool.capacity_bytes();
+    assert_eq!(pool.expand_raidz(&e, &disks[0]).unwrap_err().errno(), 22);
+    pool.expand_raidz(&disks[1], &e).unwrap();
+    let st = pool.wait_raidz_expansion().unwrap();
+    assert_eq!(st.state, "finished");
+    assert!(st.reflowed > 0);
+    assert_eq!(pool.vdev_tree().unwrap().children[0].children.len(), 5);
+    pool.sync();
+    assert!(pool.capacity_bytes() > before);
+    assert_eq!(
+        pool.open_objset("os")
+            .unwrap()
+            .read_vec(obj, 0, data.len())
+            .unwrap(),
+        data
+    );
+    pool.destroy().unwrap();
+}

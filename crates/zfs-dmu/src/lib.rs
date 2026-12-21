@@ -21,7 +21,8 @@
 //!   ([`Pool::create_encrypted_objset`], [`Pool::load_key`]); dataset properties ([`Pool::set_property`]); send
 //!   streams ([`Pool::send`], [`Pool::receive`]); vdev health and scrubs
 //!   ([`Pool::vdev_tree`], [`Pool::scrub`]); attaching, replacing and adding
-//!   disks ([`Pool::attach`], [`Pool::replace`], [`Pool::add_vdevs`]); pool
+//!   disks ([`Pool::attach`], [`Pool::replace`], [`Pool::add_vdevs`],
+//!   [`Pool::expand_raidz`]); pool
 //!   checkpoints ([`Pool::checkpoint`], [`Pool::import_rewind_to_checkpoint`]).
 //! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
 //!   [`Objset::object_info`], object and ZAP iteration, block tree traversal
@@ -86,6 +87,7 @@ mod health;
 mod objset;
 mod pool;
 mod props;
+mod raidz;
 mod runtime;
 mod sa;
 mod send;
@@ -106,6 +108,7 @@ pub use health::{ScanStatus, VdevStatus, VDEV_LABEL_START_SIZE};
 pub use objset::{DatasetInfo, Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
 pub use props::SETTABLE_PROPERTIES;
+pub use raidz::RaidzExpansion;
 pub use runtime::init;
 pub use sa::{SaAttr, SaAttrDef, SaByteswap, SA_MASTER_KEY, SA_MAX_ATTR_LEN, SA_MAX_TOTAL_LEN};
 pub use tx::{

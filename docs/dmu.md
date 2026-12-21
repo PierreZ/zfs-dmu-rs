@@ -127,6 +127,44 @@ file vdev or a mirror child, the block is at byte `4 MiB + offset`. The
 error counters (`Pool::vdev_tree`, from `spa_get_stats`, the nvlist that
 `zpool status` prints) live in memory and start at zero on each import.
 
+**RAID-Z.** *Example: [`raidz`](../crates/zfs-dmu/examples/raidz.rs), test
+`raidz_survives_lost_disks_and_expands`.* A RAID-Z vdev
+(`Layout::Raidz { parity }`, `vdev_raidz.c`) spreads each block over its
+disks in rows of `ndisks - parity` data sectors plus `parity` parity
+sectors (XOR, then Reed-Solomon style syndromes for raidz2 and raidz3). Unlike
+RAID-5, the stripe width varies: every block is a full stripe of its own,
+so a write never has to read old parity (no "write hole"). The cost lands on
+small blocks. A block of one sector still needs `parity` parity sectors, and
+each allocation is rounded up to a multiple of `parity + 1` sectors, so
+that no hole is left that is too small to use. With 4 disks and 512-byte
+sectors, the example measures the DVAs' `asize`:
+
+| Block | raidz1 | raidz2 |
+|---|---|---|
+| 512 B | 2.00x | 3.00x |
+| 4 KiB | 1.50x | 2.25x |
+| 128 KiB | 1.34x | 2.00x |
+
+With 4 KiB-sector disks (`ashift=12`) every row moves up 8x: a 4 KiB block costs what a 512 B one costs here, and a 32 KiB block what a 4 KiB one does.
+That is why small `recordsize`/`volblocksize` and RAID-Z mix badly. Since the
+DVA `asize` includes parity, ZFS reports space *deflated* by the vdev's
+ideal data ratio (`vdev_deflate_ratio`). `dmu_object_info`'s physical size
+and `zfs list` show 1.0x for large blocks, and the padding of small blocks
+shows up as unexpectedly high usage.
+
+A raidz2 survives two lost disks. In the example two of four disks are
+overwritten and a scrub rebuilds 16 MiB from the other two. A raidz1 with
+two lost disks cannot even be imported (`EIO`), because the pool's own
+metadata is gone with them. **RAID-Z expansion** (OpenZFS 2.3,
+`spa_vdev_attach` on the raidz vdev itself, `Pool::expand_raidz`) adds a
+disk to a RAID-Z vdev. A background task reflows every allocated sector onto
+the wider layout while the pool stays online (`Pool::raidz_expansion`,
+`Pool::wait_raidz_expansion`). The reflow moves sectors but does not
+re-stripe blocks: existing blocks keep their old data-to-parity ratio (2+2
+in the example, 2.00x), and only new writes use the wider rows (3+2, 1.68x).
+The pool's capacity is still computed with the original ratio, so it
+under-reports the space actually gained.
+
 **Changing disks: resilvering.** *Example:
 [`resilver`](../crates/zfs-dmu/examples/resilver.rs), test
 `attach_offline_replace_detach_add`.* Every leaf vdev keeps a **dirty time
@@ -1105,6 +1143,7 @@ Limits:
 | `spa_scan(POOL_SCAN_SCRUB)` / `spa_scan_get_stats` | `Pool::scrub`, `scan_status`, `wait_scan` | `wait_scan` forces txg syncs |
 | `spa_vdev_attach` / `spa_vdev_detach` / `spa_vdev_add` | `Pool::attach`, `Pool::replace`, `Pool::detach`, `Pool::add_vdevs` | Leaves addressed by path; resilver via `wait_scan` |
 | `vdev_offline` / `vdev_online` | `Pool::offline`, `Pool::online` | DTLs make the resilver incremental |
+| `spa_vdev_attach` on a raidz vdev, `spa_raidz_expand_get_stats` | `Pool::expand_raidz`, `Pool::raidz_expansion`, `Pool::wait_raidz_expansion` | Stats read from the `spa_get_stats` config |
 | `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |
 | `spa_checkpoint` / `spa_checkpoint_discard` / `spa_checkpoint_get_stats` | `Pool::checkpoint`, `Pool::discard_checkpoint`, `Pool::checkpoint_status` | Discard is asynchronous: `Pool::wait_checkpoint_discarded` |
 | `spa_import` with `ZFS_IMPORT_CHECKPOINT` | `Pool::import_rewind_to_checkpoint` | Consumes the checkpoint |

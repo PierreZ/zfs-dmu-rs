@@ -63,6 +63,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`checkpoint`](crates/zfs-dmu/examples/checkpoint.rs) | Pool checkpoints: space held after frees, refused vdev changes, `import --rewind-to-checkpoint`, discard |
 | [`reflink`](crates/zfs-dmu/examples/reflink.rs) | Block cloning (`cp --reflink`) through the BRT: free copies, partial restores from a snapshot, the rules |
 | [`layout`](crates/zfs-dmu/examples/layout.rs) | Per-object block size, indirect block size, checksum and compression, and what each choice costs |
+| [`raidz`](crates/zfs-dmu/examples/raidz.rs) | RAID-Z: parity cost per block size, two lost disks, expansion with a fifth disk |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen
