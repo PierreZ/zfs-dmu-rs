@@ -15,6 +15,7 @@
 #include <sys/txg.h>
 #include <sys/dmu.h>
 #include <sys/zap.h>
+#include <sys/sa.h>
 #include <sys/dsl_destroy.h>
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>

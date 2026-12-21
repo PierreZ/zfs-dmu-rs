@@ -89,6 +89,10 @@ fn main() {
         // (-1ULL) macros: bindgen types them as i32, we redefine them as u64.
         .blocklist_item("DMU_NEW_OBJECT|DMU_OBJECT_END")
         // ZAP.
+        .allowlist_function("sa_(setup|handle_get|handle_destroy|lookup|update|remove|size|replace_all_by_template)")
+        .allowlist_type("sa_attr_reg_t|sa_bulk_attr_t|sa_bswap_type_t|sa_handle_type_t")
+        .allowlist_var("SA_ATTR_MAX_LEN")
+        .opaque_type("sa_handle_t|sa_handle")
         .allowlist_function("zap_.*")
         .allowlist_type("zap_.*")
         .allowlist_var("ZAP_.*")

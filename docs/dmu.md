@@ -20,7 +20,8 @@ Every concept below links to a runnable example. Run any of them with
   [finding what changed](#finding-what-changed), [clones](#clones),
   [rollback and renames](#rollback-and-renames), [send streams](#send-streams)
 - [8. The ZAP](#8-the-zap)
-- [9. The bonus buffer](#9-the-bonus-buffer), [large dnodes](#large-dnodes)
+- [9. The bonus buffer](#9-the-bonus-buffer), [large dnodes](#large-dnodes),
+  [system attributes](#system-attributes-sa)
 - [10. How the ZPL, zvols and Lustre use the DMU](#10-how-the-zpl-zvols-and-lustre-use-the-dmu)
 - [11. Running kernel code in userspace: libzpool](#11-running-kernel-code-in-userspace-libzpool)
 - [12. The DMU API, and its Rust mapping](#12-the-dmu-api-and-its-rust-mapping)
@@ -789,6 +790,81 @@ Note that a dnode's bonus dbuf spans the whole bonus area, which can be
 larger than the bonus length the object was created with. `read_bonus` and
 `write_bonus` stick to the object's bonus length (`ObjectInfo::bonus_size`).
 
+### System attributes (SA)
+
+*Example: [`attributes`](../crates/zfs-dmu/examples/attributes.rs); tests
+`system_attributes*`.*
+
+A raw bonus buffer is a fixed struct: adding a field to the ZPL's old
+`znode_phys_t` meant an on-disk format change. System attributes replace it
+with a self-describing format (`module/zfs/sa.c`), and that is what every
+modern ZPL file uses.
+
+- **Registry.** An objset registers *named attributes* once, each with a
+  length (or 0 for "variable") and a byteswap rule. The ZPL registers about
+  thirty (`zfs_attr_table` in `zfs_sa.c`: `ZPL_MODE`, `ZPL_SIZE`,
+  `ZPL_MTIME`, `ZPL_SYMLINK`, `ZPL_DXATTR`...). libzpool numbers them and
+  stores name → (number, length, byteswap) in a *registry* ZAP.
+- **Layouts.** Each object stores any subset of the attributes. The bonus
+  buffer (bonus type `DMU_OT_SA`) starts with an 8-byte header holding a
+  magic number, the header size and a *layout number*, followed by the
+  lengths of the variable-size attributes, then the values, 8-byte aligned.
+  A layout is the ordered list of attributes present; the *layouts* ZAP maps
+  layout numbers to lists, and new combinations get new numbers on the fly.
+- **Spill blocks.** When the attributes outgrow the bonus buffer, the last
+  128 bytes of the bonus area become a block pointer to a *spill block*
+  (up to 128 KiB, `DMU_OT_SA` too), which has its own header and layout. The
+  ZPL keeps small xattrs as SA (`xattr=sa`), and large dnodes exist mostly
+  to keep them out of spill blocks.
+- **Master node.** The registry and layout ZAPs hang off an *SA master node*
+  ZAP, which the ZPL links from its master node under `SA_ATTRS`. This crate
+  links it from the root ZAP under the same key (`zfs_dmu::SA_MASTER_KEY`).
+
+Updates go through an `sa_handle_t` (`sa_handle_get`, then `sa_update`,
+`sa_remove`, `sa_bulk_update`), in a transaction that holds
+`dmu_tx_hold_sa(tx, hdl, may_grow)`. That hold covers the bonus buffer, the
+spill block if the attributes may grow, and the registry and layout ZAPs if
+a new attribute or a new layout may have to be recorded. A fixed-size
+attribute is rewritten in place; anything else makes libzpool repack the
+whole bonus buffer (and spill block) under the new layout.
+
+In this crate: `Objset::sa_setup(&[SaAttrDef])` registers the attributes and
+returns `SaAttr` handles; `TxBuilder::hold_new_sa_object` and
+`Tx::create_sa_object(type, block_size, &[(attr, value)])` create an object
+with its first attributes (`dmu_tx_hold_sa_create`, `dmu_object_alloc` with a
+`DMU_OT_SA` bonus, `sa_replace_all_by_template`); `TxBuilder::hold_sa`,
+`Tx::sa_update` and `Tx::sa_remove` change them; `Objset::sa_lookup` and
+`Objset::sa_attrs` read them.
+
+libzpool's SA code has been written for the ZPL, and assumes it in a few
+places, which the crate works around or guards against:
+
+- A brand new object's bonus buffer is all zeroes, which libzpool reads as
+  layout 1, "empty", and `ASSERT`s that this layout is known. It registers
+  layouts 0 (legacy znode) and 1 (empty) only for ZPL objsets, in memory, and
+  numbers new layouts by counting the known ones. So the crate creates the
+  layouts ZAP itself, with empty layouts 0 and 1 in it, when it creates the
+  master node: `sa_setup` loads them like any other, and real layouts start
+  at 2. It creates the registry at the same time, with the attributes of that
+  first `sa_setup` in it: the SA holds only cover linking a new registry
+  into the master node when the layout table is missing too, so a registry
+  created later would trip a `VERIFY` (the misuse fuzzer found this one),
+  and `sa_setup` refuses an empty registry.
+- The attribute table is per `objset_t` and built by the first `sa_setup`
+  only; later calls get the same table whatever list they pass, until the
+  objset is evicted. The crate therefore fixes the list registered on a
+  dataset for the rest of the process, and checks it against the on-disk
+  registry (whose lengths would silently win).
+- Writing a fixed-size attribute with another length, removing an absent
+  attribute, attributes past the 128 KiB spill block (libzpool returns
+  `EFBIG` only after it has started repacking, and `VERIFY`s the spill
+  resize) or a raw write over the SA header are all `ASSERT` or `VERIFY`
+  failures. They are refused with `EINVAL` (`ENOENT` for the absent one),
+  the registry, layouts and master node cannot be modified or freed
+  directly, and an object's last attribute cannot be removed.
+- `zdb -dddd` on an SA object of a non-ZPL objset crashes: zdb only calls
+  `sa_setup` for ZPL objsets, then dumps every SA bonus buffer as a znode.
+
 ## 10. How the ZPL, zvols and Lustre use the DMU
 
 Looking at real consumers is the best way to learn the idioms.
@@ -901,6 +977,10 @@ Limits:
 | `dmu_free_range` / `dmu_object_free` | `Tx::free_range` / `Tx::free_object` | Checked against free holds |
 | `dmu_free_long_range` / `dmu_free_long_object` | `Objset::free_long_range` / `Objset::destroy_object` | Own transactions, chunked, not atomic |
 | `dmu_bonus_hold` + `dmu_buf_will_dirty` | `Tx::write_bonus`, `Objset::read_bonus` | |
+| `sa_setup` | `Objset::sa_setup(&[SaAttrDef])` → `Vec<SaAttr>` | Creates the master node; list fixed per process |
+| `dmu_tx_hold_sa_create` + `dmu_object_alloc(DMU_OT_SA)` + `sa_replace_all_by_template` | `TxBuilder::hold_new_sa_object`, `Tx::create_sa_object` | At least one attribute |
+| `dmu_tx_hold_sa` + `sa_update` / `sa_remove` | `TxBuilder::hold_sa`, `Tx::sa_update` / `sa_remove` | Lengths and totals checked first |
+| `sa_lookup` / `sa_size` | `Objset::sa_lookup`, `Objset::sa_attrs` | |
 | `zap_add` / `zap_update` / `zap_remove` | `Tx::zap_add_u64`, `zap_update_*`, `zap_remove` | Checked against ZAP holds |
 | `zap_lookup` / `zap_length` / `zap_count` / `zap_cursor_*` | `Objset::zap_lookup_*`, `zap_value_info`, `zap_count`, `zap_entries` | |
 | `dmu_tx_callback_register` | `Tx::on_commit` | Runs on a sync thread |

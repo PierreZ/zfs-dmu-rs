@@ -38,6 +38,8 @@ pub struct Objset<'pool> {
     pub(crate) buf_lock: RwLock<()>,
     // The intent log, open on every writable objset.
     pub(crate) zil: Option<crate::zil::Zil>,
+    // System attributes registered with `sa_setup`.
+    pub(crate) sa: std::sync::Mutex<Option<crate::sa::SaTable>>,
     _pool: PhantomData<&'pool Pool>,
 }
 
@@ -95,6 +97,7 @@ impl<'pool> Objset<'pool> {
             tag,
             buf_lock: RwLock::new(()),
             zil,
+            sa: std::sync::Mutex::new(None),
             _pool: PhantomData,
         })
     }
@@ -513,6 +516,12 @@ impl<'pool> Objset<'pool> {
         let info = self
             .object_info(object)
             .map_err(|e| e.with_detail(format!("object {object}")))?;
+        if info.object_type.is_sa_internal() {
+            return Err(Error::invalid(
+                op,
+                format!("object {object} is managed by libzpool's SA code"),
+            ));
+        }
         if !zap_ok && info.object_type.is_zap() {
             return Err(Error::invalid(
                 op,

@@ -29,7 +29,7 @@ tracked files.
   Symbols from such headers are declared by hand in `src/lib.rs`
   (`spa_config_path`).
 - `crates/zfs-dmu`: the safe API (`pool.rs`, `objset.rs`, `tx.rs`, `zap.rs`,
-  `blocks.rs`, `crypto.rs`, `datasets.rs`, `props.rs`, `health.rs`, `send.rs`, `zil.rs`, `types.rs`),
+  `blocks.rs`, `crypto.rs`, `sa.rs`, `datasets.rs`, `props.rs`, `health.rs`, `send.rs`, `zil.rs`, `types.rs`),
   with tests in `tests/dmu.rs` and examples in `examples/`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.
@@ -61,6 +61,12 @@ tracked files.
 - In an encrypted objset, only object types with `DMU_OT_IS_ENCRYPTED` are
   allowed (`Tx::check_encrypted_type`): libzpool silently stores the others
   in plaintext.
+- System attributes (`sa.rs`): every SA call needs `Objset::sa_setup` first
+  (libzpool dereferences `os_sa`), SA objects are only created through
+  `Tx::create_sa_object` (a zeroed SA header must never reach
+  `sa_handle_get` without the placeholder layouts 0 and 1 that
+  `Tx::sa_create_master` writes), and the SA master, registry and layout
+  ZAPs, and `SA_ATTRS` in the root ZAP, are never writable through the API.
 - `random_api_misuse_never_aborts` fuzzes the safe API with invalid holds
   and arguments. A libzpool abort or hang it finds is a bug in the Rust
   checks: reproduce with `ZFS_DMU_TEST_SEED=<seed> FUZZ_LOG=1`, then fix it
