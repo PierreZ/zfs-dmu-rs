@@ -28,6 +28,8 @@ pub const SETTABLE_PROPERTIES: &[&str] = &[
     "primarycache",
     "secondarycache",
     "dnodesize",
+    "special_small_blocks",
+    "sync",
 ];
 
 fn prop(op: &'static str, name: &str) -> Result<(sys::zfs_prop_t, CString)> {
@@ -125,6 +127,13 @@ impl Pool {
                             .contains(&n)
                 }
                 "copies" => (1..=3).contains(&n),
+                // Blocks up to this size go to the special class.
+                "special_small_blocks" => {
+                    n == 0
+                        || (n.is_power_of_two()
+                            && (sys::SPA_MINBLOCKSIZE as u64..=sys::SPA_MAXBLOCKSIZE as u64)
+                                .contains(&n))
+                }
                 _ => false,
             };
             if !ok {

@@ -165,6 +165,29 @@ in the example, 2.00x), and only new writes use the wider rows (3+2, 1.68x).
 The pool's capacity is still computed with the original ratio, so it
 under-reports the space actually gained.
 
+**Allocation classes.** *Example:
+[`classes`](../crates/zfs-dmu/examples/classes.rs), test
+`allocation_classes`.* Each top-level vdev belongs to an allocation class
+(`alloc_bias` in its config, `Pool::add_class_vdevs`). The metaslab
+allocator picks the class of each block when it allocates it
+(`spa_preferred_class`, from the block's type, level and size):
+
+- **special** (typically an SSD mirror in front of disks) gets every
+  metadata block (indirect blocks, dnodes, ZAPs, the MOS) and the data blocks
+  up to the dataset's `special_small_blocks`. In the example, a 32 MiB object
+  with 128K blocks lands entirely on the normal class, while a 20000-entry ZAP
+  lands entirely on the special class. With `special_small_blocks=16K`, a
+  4K-block object follows the metadata. A full special class spills over to
+  the normal one.
+- **dedup** holds only the dedup table.
+- **log** (a "SLOG") holds intent log blocks. `zio_alloc_zil` tries it first,
+  then space reserved on the special and normal vdevs. In the example, 200
+  logged 4 KiB writes, each followed by `commit_log`, write 1.6 MiB to the
+  log vdev and nothing else until the txg syncs.
+
+`Pool::class_allocated` (`metaslab_class_get_alloc`) shows the space per
+class, and `VdevStatus::bytes_written` shows the traffic per vdev.
+
 **Changing disks: resilvering.** *Example:
 [`resilver`](../crates/zfs-dmu/examples/resilver.rs), test
 `attach_offline_replace_detach_add`.* Every leaf vdev keeps a **dirty time
@@ -659,6 +682,12 @@ Things to know:
   get its writes back. Here, create objects with `commit_sync` before you
   rely on the log for them. A replayed write to an object that no longer
   exists is skipped.
+- **A log vdev takes the log blocks** when the pool has one (see
+  "Allocation classes" in section 2); otherwise they are allocated from
+  space reserved on the normal vdevs (`embedded_log` class).
+- **`sync=disabled` turns `zil_commit` into a no-op**: `commit_log` returns
+  at once and nothing is durable before the txg syncs. The `classes`
+  example shows 200 commits in 3 ms.
 - **`WR_NEED_COPY` records carry the data as of the commit**, not as of the
   write. A later unlogged write to the same range ends up in the log.
 
@@ -1144,6 +1173,8 @@ Limits:
 | `spa_vdev_attach` / `spa_vdev_detach` / `spa_vdev_add` | `Pool::attach`, `Pool::replace`, `Pool::detach`, `Pool::add_vdevs` | Leaves addressed by path; resilver via `wait_scan` |
 | `vdev_offline` / `vdev_online` | `Pool::offline`, `Pool::online` | DTLs make the resilver incremental |
 | `spa_vdev_attach` on a raidz vdev, `spa_raidz_expand_get_stats` | `Pool::expand_raidz`, `Pool::raidz_expansion`, `Pool::wait_raidz_expansion` | Stats read from the `spa_get_stats` config |
+| `spa_vdev_add` with `alloc_bias` / `is_log` | `Pool::add_class_vdevs(vdevs, layout, VdevClass)` | special, dedup or log; a log cannot be RAID-Z |
+| `metaslab_class_get_alloc(spa_{normal,special,dedup,log}_class)` | `Pool::class_allocated` | |
 | `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |
 | `spa_checkpoint` / `spa_checkpoint_discard` / `spa_checkpoint_get_stats` | `Pool::checkpoint`, `Pool::discard_checkpoint`, `Pool::checkpoint_status` | Discard is asynchronous: `Pool::wait_checkpoint_discarded` |
 | `spa_import` with `ZFS_IMPORT_CHECKPOINT` | `Pool::import_rewind_to_checkpoint` | Consumes the checkpoint |

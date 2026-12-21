@@ -31,6 +31,9 @@ pub struct VdevStatus {
     pub path: Option<String>,
     /// The vdev's GUID (unique in the pool).
     pub guid: u64,
+    /// The allocation class of a top-level vdev: `special`, `dedup` or
+    /// `log` (`alloc_bias`), `None` for normal vdevs.
+    pub class: Option<String>,
     /// `ONLINE`, `DEGRADED`, `FAULTED`, ...
     pub state: &'static str,
     /// Bytes allocated on this vdev (top-level vdevs only).
@@ -124,6 +127,7 @@ unsafe fn vdev_status(nv: *mut sys::nvlist_t) -> VdevStatus {
     let mut st = VdevStatus {
         kind: lookup_str(nv, sys::ZPOOL_CONFIG_TYPE).unwrap_or_default(),
         path: lookup_str(nv, sys::ZPOOL_CONFIG_PATH),
+        class: lookup_str(nv, sys::ZPOOL_CONFIG_ALLOCATION_BIAS),
         guid: {
             let mut g = 0u64;
             sys::nvlist_lookup_uint64(nv, key(sys::ZPOOL_CONFIG_GUID), &mut g);

@@ -3079,3 +3079,76 @@ fn raidz_survives_lost_disks_and_expands() {
     );
     pool.destroy().unwrap();
 }
+
+#[test]
+fn allocation_classes() {
+    use zfs_dmu::{Layout, VdevClass};
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |n: &str| Pool::create_file_vdev(dir.path().join(n), VDEV_SIZE).unwrap();
+    let pool = Pool::create("classes-test", &[mk("data")]).unwrap();
+    pool.add_class_vdevs(&[mk("s0"), mk("s1")], Layout::Mirror, VdevClass::Special)
+        .unwrap();
+    pool.add_class_vdevs(&[mk("log")], Layout::Stripe, VdevClass::Log)
+        .unwrap();
+    assert_eq!(
+        pool.add_class_vdevs(
+            &[mk("l1"), mk("l2")],
+            Layout::Raidz { parity: 1 },
+            VdevClass::Log
+        )
+        .unwrap_err()
+        .errno(),
+        22
+    );
+    let tree = pool.vdev_tree().unwrap();
+    let classes: Vec<_> = tree.children.iter().map(|c| c.class.as_deref()).collect();
+    assert_eq!(classes, [None, Some("special"), Some("log")]);
+
+    pool.create_objset("os").unwrap();
+    pool.set_property("os", "special_small_blocks", "16K")
+        .unwrap();
+    assert_eq!(
+        pool.property("os", "special_small_blocks").unwrap(),
+        "16384"
+    );
+    assert_eq!(
+        pool.set_property("os", "special_small_blocks", "3000")
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    pool.set_property("os", "compression", "off").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    pool.sync();
+    let base = pool.class_allocated();
+    // Large blocks go to the normal class, small ones to the special one.
+    new_object_with(&os, &noise(8 << 20, 1), 131072);
+    pool.sync();
+    let big = pool.class_allocated();
+    assert!(big.normal - base.normal >= 8 << 20);
+    assert!(big.special - base.special < 1 << 20);
+    new_object_with(&os, &noise(4 << 20, 2), 4096);
+    pool.sync();
+    let small = pool.class_allocated();
+    assert!(small.special - big.special >= 3 << 20);
+    assert!(small.normal - big.normal < 1 << 20);
+
+    // Logged writes land on the log vdev. The first commit creates the
+    // log chain, which waits for a txg (and so skips the log): warm up.
+    let obj = new_object_with(&os, &[0u8; 1], 131072);
+    let logged = |seed| {
+        let mut b = os.tx();
+        b.hold_write(obj, 0, 1 << 20);
+        let mut tx = b.assign().unwrap();
+        tx.write_logged(obj, 0, &noise(1 << 20, seed)).unwrap();
+        tx.commit();
+        os.commit_log().unwrap();
+    };
+    logged(3);
+    let log_written = |p: &Pool| p.vdev_tree().unwrap().children[2].bytes_written;
+    let before = log_written(&pool);
+    logged(4);
+    assert!(log_written(&pool) - before >= 1 << 20);
+    drop(os);
+    pool.destroy().unwrap();
+}

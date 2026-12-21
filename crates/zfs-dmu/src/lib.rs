@@ -22,7 +22,7 @@
 //!   streams ([`Pool::send`], [`Pool::receive`]); vdev health and scrubs
 //!   ([`Pool::vdev_tree`], [`Pool::scrub`]); attaching, replacing and adding
 //!   disks ([`Pool::attach`], [`Pool::replace`], [`Pool::add_vdevs`],
-//!   [`Pool::expand_raidz`]); pool
+//!   [`Pool::expand_raidz`], [`Pool::add_class_vdevs`]); pool
 //!   checkpoints ([`Pool::checkpoint`], [`Pool::import_rewind_to_checkpoint`]).
 //! * [`Objset`]: reads ([`Objset::read`], zero-copy [`Objset::with_block`]),
 //!   [`Objset::object_info`], object and ZAP iteration, block tree traversal
@@ -116,6 +116,7 @@ pub use tx::{
     MAX_DNODE_SIZE, MAX_INDIRECT_SHIFT, MAX_OBJECT, MIN_INDIRECT_SHIFT, OBJECT_END,
 };
 pub use types::{ObjectInfo, ObjectType};
+pub use vdevs::{ClassSpace, VdevClass};
 pub use zap::{ZapEntries, ZapEntry, ZapValueInfo};
 
 /// The raw bindings, for anything the safe API does not cover yet.

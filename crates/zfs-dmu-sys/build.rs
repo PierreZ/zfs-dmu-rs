@@ -113,7 +113,7 @@ fn main() {
         .allowlist_function("nvpair_.*")
         .allowlist_var("NV_UNIQUE_NAME.*")
         .allowlist_var("ZPOOL_CONFIG_.*")
-        .allowlist_var("VDEV_TYPE_.*")
+        .allowlist_var("VDEV_TYPE_.*|VDEV_ALLOC_BIAS_.*")
         .allowlist_function("zpool_prop_to_name|zfs_prop_to_name")
         // Dataset properties (compression, checksum, recordsize, copies...).
         .allowlist_function("dsl_props_set|dsl_prop_get_integer")
@@ -121,7 +121,7 @@ fn main() {
         .allowlist_type("zprop_type_t|zprop_source_t|zfs_type_t")
         .allowlist_var("ZPROP_.*")
         // Pool-wide space and dedup accounting.
-        .allowlist_function("metaslab_class_get_(alloc|space)|spa_(normal|special|dedup)_class|spa_get_dspace|ddt_get_pool_dedup_ratio")
+        .allowlist_function("metaslab_class_get_(alloc|space)|spa_(normal|special|dedup|log)_class|spa_get_dspace|ddt_get_pool_dedup_ratio")
         .opaque_type("metaslab_class|ddt.*")
         // Send streams (zfs send / zfs receive, without the ioctls).
         .allowlist_function("zfs_file_(open|close|read)")

@@ -10,11 +10,41 @@
 //! online only resilvers what it missed.
 
 use std::path::Path;
+use std::ptr;
 
 use zfs_dmu_sys as sys;
 
 use crate::error::{check, Error, Result};
 use crate::pool::{leaf_nvlist, no_cachefile_props, pool_name, vdev_root, Layout, NvList, Pool};
+
+/// The allocation class of a top-level vdev (`alloc_bias`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VdevClass {
+    /// Ordinary data vdevs.
+    Normal,
+    /// Metadata (indirect blocks, dnodes, ZAPs, ...), and data blocks up to
+    /// the dataset's `special_small_blocks`: a small, fast vdev (SSD in
+    /// front of disks). Falls back to the normal class when full.
+    Special,
+    /// The dedup table only.
+    Dedup,
+    /// A separate intent log ("SLOG"): ZIL blocks, written by every
+    /// synchronous commit and freed a txg or two later.
+    Log,
+}
+
+/// Bytes allocated per allocation class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClassSpace {
+    /// Normal (data) vdevs.
+    pub normal: u64,
+    /// Special vdevs.
+    pub special: u64,
+    /// Dedup vdevs.
+    pub dedup: u64,
+    /// Log vdevs.
+    pub log: u64,
+}
 
 impl Pool {
     /// Add top-level vdevs to the pool (`zpool add`, `spa_vdev_add`):
@@ -29,6 +59,71 @@ impl Pool {
             OP,
             self.with_spa(|spa| unsafe { sys::spa_vdev_add(spa, root.0, 1) }),
         )
+    }
+
+    /// Add `vdevs` as new top-level vdevs of an allocation class
+    /// (`zpool add <pool> special|dedup|log ...`): `layout` arranges them
+    /// as for [`Pool::add_vdevs`] (a log cannot be RAID-Z). See
+    /// [`VdevClass`] for what goes where, and [`Pool::class_allocated`].
+    pub fn add_class_vdevs<P: AsRef<Path>>(
+        &self,
+        vdevs: &[P],
+        layout: Layout,
+        class: VdevClass,
+    ) -> Result<()> {
+        const OP: &str = "spa_vdev_add";
+        if class == VdevClass::Log && matches!(layout, Layout::Raidz { .. }) {
+            return Err(Error::invalid(OP, "a log vdev cannot be RAID-Z"));
+        }
+        let root = vdev_root(OP, vdevs, layout)?;
+        let bias = match class {
+            VdevClass::Normal => None,
+            VdevClass::Special => Some(sys::VDEV_ALLOC_BIAS_SPECIAL.as_slice()),
+            VdevClass::Dedup => Some(sys::VDEV_ALLOC_BIAS_DEDUP.as_slice()),
+            VdevClass::Log => Some(sys::VDEV_ALLOC_BIAS_LOG.as_slice()),
+        };
+        // Mark every top-level vdev, as zpool's make_root_vdev does.
+        unsafe {
+            let mut kids: *mut *mut sys::nvlist_t = ptr::null_mut();
+            let mut n: sys::uint_t = 0;
+            check(
+                OP,
+                sys::nvlist_lookup_nvlist_array(
+                    root.0,
+                    key(sys::ZPOOL_CONFIG_CHILDREN),
+                    &mut kids,
+                    &mut n,
+                ),
+            )?;
+            for i in 0..n as usize {
+                let top = *kids.add(i);
+                sys::fnvlist_add_uint64(
+                    top,
+                    key(sys::ZPOOL_CONFIG_IS_LOG),
+                    u64::from(class == VdevClass::Log),
+                );
+                if let Some(b) = bias {
+                    sys::fnvlist_add_string(top, key(sys::ZPOOL_CONFIG_ALLOCATION_BIAS), key(b));
+                }
+            }
+        }
+        check(
+            OP,
+            self.with_spa(|spa| unsafe { sys::spa_vdev_add(spa, root.0, 1) }),
+        )
+    }
+
+    /// Bytes allocated in each allocation class (`metaslab_class_get_alloc`),
+    /// as of the last synced txg.
+    pub fn class_allocated(&self) -> ClassSpace {
+        self.with_spa(|spa| unsafe {
+            ClassSpace {
+                normal: sys::metaslab_class_get_alloc(sys::spa_normal_class(spa)),
+                special: sys::metaslab_class_get_alloc(sys::spa_special_class(spa)),
+                dedup: sys::metaslab_class_get_alloc(sys::spa_dedup_class(spa)),
+                log: sys::metaslab_class_get_alloc(sys::spa_log_class(spa)),
+            }
+        })
     }
 
     /// Mirror the leaf vdev `existing` onto `new` (`zpool attach`): a
