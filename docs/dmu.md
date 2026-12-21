@@ -151,6 +151,9 @@ reading them. The example shows the consequences:
   `Pool::add_vdevs`) shrink a mirror and add a top-level vdev. Existing
   data stays where it is; the allocator favours the emptier top-level vdev
   for new writes, which is how a pool rebalances over time.
+- `zpool split` (`spa_vdev_split_mirror`, `Pool::split`) takes one disk out
+  of every mirror and makes a new pool of them, with a new GUID: an instant,
+  full copy of the pool, as of the split's txg.
 
 These are the same functions the `zpool` ioctls call, and they refuse what
 would lose data (offlining the last good copy: `EBUSY`; a smaller disk:
@@ -1011,6 +1014,7 @@ Limits:
 | `spa_scan(POOL_SCAN_SCRUB)` / `spa_scan_get_stats` | `Pool::scrub`, `scan_status`, `wait_scan` | `wait_scan` forces txg syncs |
 | `spa_vdev_attach` / `spa_vdev_detach` / `spa_vdev_add` | `Pool::attach`, `Pool::replace`, `Pool::detach`, `Pool::add_vdevs` | Leaves addressed by path; resilver via `wait_scan` |
 | `vdev_offline` / `vdev_online` | `Pool::offline`, `Pool::online` | DTLs make the resilver incremental |
+| `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |
 | `metaslab_class_get_alloc`, `ddt_get_pool_dedup_ratio` | `Pool::allocated_bytes`, `Pool::dedup_ratio_percent` | Pool-wide, as of the last synced txg |
 | `zap_create` | `Tx::create_zap` | Needs `hold_new_zap` |
 | `dmu_write` | `Tx::write` | Checked against write holds |

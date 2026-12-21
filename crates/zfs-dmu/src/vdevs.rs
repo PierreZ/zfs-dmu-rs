@@ -14,7 +14,7 @@ use std::path::Path;
 use zfs_dmu_sys as sys;
 
 use crate::error::{check, Error, Result};
-use crate::pool::{leaf_nvlist, vdev_root, Layout, NvList, Pool};
+use crate::pool::{leaf_nvlist, no_cachefile_props, pool_name, vdev_root, Layout, NvList, Pool};
 
 impl Pool {
     /// Add top-level vdevs to the pool (`zpool add`, `spa_vdev_add`):
@@ -106,6 +106,76 @@ impl Pool {
         Ok(crate::health::state_name(state as u64))
     }
 
+    /// Split the pool in two (`zpool split`): the last disk of every
+    /// mirror leaves this pool and becomes a new pool, `new_name`, holding
+    /// the same data as of now. Every top-level vdev must be a healthy
+    /// mirror. The new pool is returned imported; it has a new GUID, and
+    /// the two pools evolve independently from there.
+    pub fn split(&self, new_name: &str) -> Result<Pool> {
+        const OP: &str = "spa_vdev_split_mirror";
+        let cname = pool_name(OP, new_name)?;
+        // The leaf nvlists come from the pool's own config, like
+        // `zpool split` does (they carry the GUIDs the split looks up).
+        let mut config: *mut sys::nvlist_t = std::ptr::null_mut();
+        check("spa_get_stats", unsafe {
+            sys::spa_get_stats(
+                std::ffi::CString::new(self.name())
+                    .expect("validated pool name")
+                    .as_ptr(),
+                &mut config,
+                std::ptr::null_mut(),
+                0,
+            )
+        })?;
+        let config = NvList(config);
+        let mut leaves = Vec::new();
+        unsafe {
+            let mut tree = std::ptr::null_mut();
+            check(
+                "spa_get_stats",
+                sys::nvlist_lookup_nvlist(config.0, key(sys::ZPOOL_CONFIG_VDEV_TREE), &mut tree),
+            )?;
+            for top in children(tree) {
+                let mut kind: *const std::os::raw::c_char = std::ptr::null();
+                sys::nvlist_lookup_string(top, key(sys::ZPOOL_CONFIG_TYPE), &mut kind);
+                let is_mirror = !kind.is_null()
+                    && std::ffi::CStr::from_ptr(kind).to_bytes_with_nul() == sys::VDEV_TYPE_MIRROR;
+                let kids = children(top);
+                let Some(&last) = kids.last().filter(|_| is_mirror) else {
+                    return Err(Error::invalid(OP, "every top-level vdev must be a mirror"));
+                };
+                let mut dup = std::ptr::null_mut();
+                check("nvlist_dup", sys::nvlist_dup(last, &mut dup, 0))?;
+                leaves.push(NvList(dup));
+            }
+        }
+        let root = NvList::new();
+        root.add_str(
+            sys::ZPOOL_CONFIG_TYPE,
+            crate::pool::cstr(sys::VDEV_TYPE_ROOT),
+        );
+        root.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &leaves);
+        let newconfig = NvList::new();
+        unsafe {
+            sys::fnvlist_add_nvlist(newconfig.0, key(sys::ZPOOL_CONFIG_VDEV_TREE), root.0);
+            sys::fnvlist_add_string(
+                newconfig.0,
+                key(sys::ZPOOL_CONFIG_POOL_NAME),
+                cname.as_ptr(),
+            );
+        }
+        let version = self.with_spa(|spa| unsafe { sys::spa_version(spa) });
+        newconfig.add_u64(sys::ZPOOL_CONFIG_VERSION, version);
+        let props = no_cachefile_props();
+        check(
+            OP,
+            self.with_spa(|spa| unsafe {
+                sys::spa_vdev_split_mirror(spa, cname.as_ptr(), newconfig.0, props.0, 0)
+            }),
+        )?;
+        Ok(Pool::imported(cname))
+    }
+
     /// GUID of the leaf vdev at `path`.
     fn leaf_guid(&self, op: &'static str, path: &Path) -> Result<u64> {
         let abs = std::path::absolute(path)
@@ -121,4 +191,20 @@ impl Pool {
                     .with_detail(format!("no vdev {want} in pool {}", self.name()))
             })
     }
+}
+
+fn key(k: &[u8]) -> *const std::os::raw::c_char {
+    assert_eq!(k.last(), Some(&0));
+    k.as_ptr() as *const std::os::raw::c_char
+}
+
+/// The `children` array of a vdev nvlist (borrowed).
+unsafe fn children(nv: *mut sys::nvlist_t) -> Vec<*mut sys::nvlist_t> {
+    let mut kids: *mut *mut sys::nvlist_t = std::ptr::null_mut();
+    let mut n: sys::uint_t = 0;
+    if sys::nvlist_lookup_nvlist_array(nv, key(sys::ZPOOL_CONFIG_CHILDREN), &mut kids, &mut n) != 0
+    {
+        return Vec::new();
+    }
+    (0..n as usize).map(|i| *kids.add(i)).collect()
 }
