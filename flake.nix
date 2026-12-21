@@ -64,7 +64,7 @@
             program = "${pkg}/bin/zfs-dmu-${name}";
             meta.description = "zfs-dmu example: ${name}";
           };
-          names = [ "hello" "objects" "snapshots" "txg" "tree" "inspect" "concurrency" "kv" "blocks" "changes" "clones" "bench" "properties" "dnodes" "selfheal" "replicate" ];
+          names = [ "hello" "objects" "snapshots" "txg" "tree" "inspect" "concurrency" "kv" "blocks" "changes" "clones" "bench" "properties" "dnodes" "selfheal" "replicate" "dbufs" ];
         in
         nixpkgs.lib.genAttrs names app // { default = app "hello"; });
 
@@ -96,6 +96,8 @@
               echo "=== $ex"
               ${pkg}/bin/zfs-dmu-$ex
             done
+            echo "=== dbufs (small)"
+            ${pkg}/bin/zfs-dmu-dbufs 16
             echo "=== bench (small)"
             ${pkg}/bin/zfs-dmu-bench 32
             echo "=== kv"

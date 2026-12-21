@@ -4,6 +4,7 @@ use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::os::raw::c_void;
 use std::ptr::{self, NonNull};
+use std::sync::RwLock;
 
 use zfs_dmu_sys as sys;
 
@@ -30,6 +31,10 @@ pub struct Objset<'pool> {
     // The address of this box is the "tag" that identifies our hold on the
     // objset (libzpool tracks holders by tag when reference tracking is on).
     tag: Box<u8>,
+    // Borrowed dbuf data (`with_block`) must not change underneath the
+    // borrower. Writes to object data take this exclusively for the
+    // duration of the copy into the dbufs; borrowers take it shared.
+    pub(crate) buf_lock: RwLock<()>,
     _pool: PhantomData<&'pool Pool>,
 }
 
@@ -59,6 +64,7 @@ impl<'pool> Objset<'pool> {
             name,
             readonly,
             tag,
+            buf_lock: RwLock::new(()),
             _pool: PhantomData,
         })
     }
@@ -268,6 +274,55 @@ impl<'pool> Objset<'pool> {
             return Ok(());
         }
         check("traverse_dataset", rc)
+    }
+
+    /// Borrow the block of `object` that contains `offset`, without copying
+    /// it: `f` gets the block's offset in the object and its bytes, straight
+    /// from the dbuf (and so from the ARC). This is `dmu_buf_hold` +
+    /// `dmu_buf_rele`, the primitive `dmu_read` is built on.
+    ///
+    /// The block is held for the duration of `f`, and writes to this objset
+    /// (`Tx::write`, `free_range`, ...) wait until it returns. A hole reads
+    /// as zeroes. ZAP objects are refused: their blocks are only meaningful
+    /// through the ZAP code, which has its own locking.
+    pub fn with_block<R>(
+        &self,
+        object: u64,
+        offset: u64,
+        f: impl FnOnce(u64, &[u8]) -> R,
+    ) -> Result<R> {
+        const OP: &str = "dmu_buf_hold";
+        crate::tx::check_object(OP, object)?;
+        if self.object_info(object)?.object_type.is_zap() {
+            return Err(Error::invalid(OP, format!("object {object} is a ZAP")));
+        }
+        let _guard = self.buf_lock.read().unwrap_or_else(|e| e.into_inner());
+        let mut db = ptr::null_mut();
+        check(OP, unsafe {
+            sys::dmu_buf_hold(
+                self.raw(),
+                object,
+                offset,
+                tag_ptr(&self.tag),
+                &mut db,
+                sys::DMU_READ_PREFETCH,
+            )
+        })?;
+        struct Rele(*mut sys::dmu_buf_t, *const c_void);
+        impl Drop for Rele {
+            fn drop(&mut self) {
+                unsafe { sys::dmu_buf_rele(self.0, self.1) }
+            }
+        }
+        let _rele = Rele(db, tag_ptr(&self.tag));
+        let (off, data) = unsafe {
+            let db = &*db;
+            (
+                db.db_offset,
+                std::slice::from_raw_parts(db.db_data as *const u8, db.db_size as usize),
+            )
+        };
+        Ok(f(off, data))
     }
 
     /// Copy the bonus buffer of `object`: the `bonus_len` bytes chosen

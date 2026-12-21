@@ -509,6 +509,7 @@ impl<'os> Tx<'os> {
         self.require("dmu_write", ok, || {
             format!("write of {len} bytes at {offset} in object {object}")
         })?;
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
         unsafe {
             sys::dmu_write(
                 self.os.raw(),
@@ -559,6 +560,72 @@ impl<'os> Tx<'os> {
         res
     }
 
+    /// Modify the block of `object` that contains `offset` in place: `f`
+    /// gets the block's offset in the object and its bytes, already marked
+    /// dirty in this transaction (`dmu_buf_hold` + `dmu_buf_will_dirty`).
+    /// No copy in, no copy out: this is how the ZPL updates a block it
+    /// already has in memory.
+    ///
+    /// The write hold must cover the *whole* block, since the block size is
+    /// only known once it is held. ZAP objects are refused.
+    pub fn modify_block<R>(
+        &mut self,
+        object: u64,
+        offset: u64,
+        f: impl FnOnce(u64, &mut [u8]) -> R,
+    ) -> Result<R> {
+        const OP: &str = "dmu_buf_will_dirty";
+        check_object(OP, object)?;
+        let info = self.os.object_info(object)?;
+        if info.object_type.is_zap() {
+            return Err(Error::invalid(OP, format!("object {object} is a ZAP")));
+        }
+        let bs = info.data_block_size as u64;
+        let start = offset / bs * bs;
+        let ok = self.holds.iter().any(|h| match *h {
+            Hold::Write {
+                target,
+                offset: ho,
+                len: hl,
+            } => self.target_ok(object, target) && covers(ho, hl, start, bs),
+            _ => false,
+        });
+        self.require(OP, ok, || {
+            format!("write of the whole block [{start}, +{bs}) of object {object}")
+        })?;
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let tag = 0u8;
+        let mut db = ptr::null_mut();
+        check("dmu_buf_hold", unsafe {
+            sys::dmu_buf_hold(
+                self.os.raw(),
+                object,
+                offset,
+                tag_ptr(&tag),
+                &mut db,
+                sys::DMU_READ_PREFETCH,
+            )
+        })?;
+        let out = unsafe {
+            debug_assert_eq!((*db).db_offset, start);
+            debug_assert_eq!((*db).db_size, bs);
+            sys::dmu_buf_will_dirty(db, self.tx.as_ptr());
+            let data =
+                std::slice::from_raw_parts_mut((*db).db_data as *mut u8, (*db).db_size as usize);
+            let off = (*db).db_offset;
+            // Release even if `f` panics.
+            struct Rele(*mut sys::dmu_buf_t, *const c_void);
+            impl Drop for Rele {
+                fn drop(&mut self) {
+                    unsafe { sys::dmu_buf_rele(self.0, self.1) }
+                }
+            }
+            let _rele = Rele(db, tag_ptr(&tag));
+            f(off, data)
+        };
+        Ok(out)
+    }
+
     fn free_declared(&self, object: u64, offset: u64, len: u64) -> bool {
         !self.freed.contains(&object)
             && self.holds.iter().any(|h| match *h {
@@ -578,6 +645,7 @@ impl<'os> Tx<'os> {
             self.free_declared(object, offset, len),
             || format!("free of {len} bytes at {offset} in object {object}"),
         )?;
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
         check("dmu_free_range", unsafe {
             sys::dmu_free_range(self.os.raw(), object, offset, len, self.tx.as_ptr())
         })
@@ -590,6 +658,7 @@ impl<'os> Tx<'os> {
             self.free_declared(object, 0, OBJECT_END),
             || format!("free of the whole object {object}"),
         )?;
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
         check("dmu_object_free", unsafe {
             sys::dmu_object_free(self.os.raw(), object, self.tx.as_ptr())
         })?;

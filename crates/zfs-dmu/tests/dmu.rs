@@ -1167,3 +1167,91 @@ fn send_and_receive_full_and_incremental() {
         "the root ZAP came along"
     );
 }
+
+#[test]
+fn borrow_and_modify_blocks_in_place() {
+    let (_dir, pool) = fresh_pool("dbuf");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let data = noise(4 * 4096, 11);
+    let obj = new_object_with(&os, &data, 4096);
+
+    // Borrow: the block containing the offset, as stored.
+    let (off, first) = os
+        .with_block(obj, 5000, |off, b| (off, b[..16].to_vec()))
+        .unwrap();
+    assert_eq!(off, 4096);
+    assert_eq!(first, &data[4096..4096 + 16]);
+    // Past the end: a hole, zeroes.
+    assert!(os
+        .with_block(obj, 1 << 20, |_, b| b.iter().all(|&x| x == 0))
+        .unwrap());
+    assert_eq!(os.with_block(999, 0, |_, _| ()).unwrap_err().errno(), 2);
+    assert_eq!(
+        os.with_block(zfs_dmu::ROOT_ZAP, 0, |_, _| ())
+            .unwrap_err()
+            .errno(),
+        22
+    );
+
+    // Modify in place: needs a write hold over the whole block.
+    let mut tx = os.tx();
+    tx.hold_write(obj, 8192 + 100, 8);
+    let mut tx = tx.assign().unwrap();
+    assert_eq!(
+        tx.modify_block(obj, 8192, |_, _| ()).unwrap_err().errno(),
+        22,
+        "partial hold"
+    );
+    drop(tx);
+    let mut tx = os.tx();
+    tx.hold_write(obj, 8192, 4096);
+    let mut tx = tx.assign().unwrap();
+    let off = tx
+        .modify_block(obj, 8192 + 100, |off, b| {
+            b[100..108].copy_from_slice(&42u64.to_le_bytes());
+            off
+        })
+        .unwrap();
+    assert_eq!(off, 8192);
+    // Visible to readers right away, before the txg syncs.
+    assert_eq!(
+        os.read_vec(obj, 8292, 8).unwrap(),
+        42u64.to_le_bytes().to_vec()
+    );
+    tx.commit_sync();
+    let mut expect = data.clone();
+    expect[8292..8300].copy_from_slice(&42u64.to_le_bytes());
+    assert_eq!(os.read_vec(obj, 0, expect.len()).unwrap(), expect);
+}
+
+#[test]
+fn borrowed_blocks_never_tear() {
+    let (_dir, pool) = fresh_pool("tear");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let obj = new_object_with(&os, &[0u8; 65536], 65536);
+    std::thread::scope(|s| {
+        let os = &os;
+        s.spawn(move || {
+            for k in 1..=200u8 {
+                let mut tx = os.tx();
+                tx.hold_write(obj, 0, 65536);
+                let mut tx = tx.assign().unwrap();
+                tx.write(obj, 0, &[k; 65536]).unwrap();
+                tx.commit();
+            }
+        });
+        for _ in 0..3 {
+            s.spawn(move || {
+                for _ in 0..500 {
+                    os.with_block(obj, 0, |_, b| {
+                        let first = b[0];
+                        assert!(b.iter().all(|&x| x == first), "torn block");
+                    })
+                    .unwrap();
+                }
+            });
+        }
+    });
+}
