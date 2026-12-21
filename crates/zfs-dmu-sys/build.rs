@@ -52,7 +52,7 @@ fn main() {
         .allowlist_type("spa_mode(_t)?")
         .allowlist_var("SPA_MODE_.*")
         // SPA: pools.
-        .allowlist_function("spa_(create|open|close|export|import|destroy|lookup|name|guid|get_dsl|last_synced_txg|first_txg|version|freeze|sync_allpools)")
+        .allowlist_function("spa_(create|open|close|export|import|destroy|lookup|name|guid|get_dsl|last_synced_txg|first_txg|version|freeze|sync_allpools|maxblocksize)")
         .allowlist_var("SPA_(MINDEVSIZE|MINBLOCKSIZE|MAXBLOCKSIZE|OLD_MAXBLOCKSIZE|VERSION)")
         // Pool discovery (libzutil, bundled in libzpool).
         .allowlist_function("zpool_(find_config|search_import|read_label)")

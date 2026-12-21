@@ -26,6 +26,7 @@ use std::ptr::{self, NonNull};
 use zfs_dmu_sys as sys;
 
 use crate::bclone::WriterGuard;
+use crate::blocks::{Checksum, Compression};
 use crate::error::{check, Error, Result};
 use crate::objset::{tag_ptr, zap_key, Objset};
 use crate::sa::{SaAttr, SaAttrDef, SA_MASTER_KEY};
@@ -62,6 +63,12 @@ const ERESTART: i32 = 85;
 
 /// Largest range a single write hold may cover (`DMU_MAX_ACCESS`, 64 MiB).
 pub const MAX_ACCESS: u64 = sys::DMU_MAX_ACCESS as u64;
+
+/// Smallest and largest indirect block shifts (`DN_MIN_INDBLKSHIFT`,
+/// `DN_MAX_INDBLKSHIFT`: 4 KiB to 128 KiB indirect blocks).
+pub const MIN_INDIRECT_SHIFT: u8 = 12;
+/// See [`MIN_INDIRECT_SHIFT`].
+pub const MAX_INDIRECT_SHIFT: u8 = 17;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -820,6 +827,146 @@ impl<'os> Tx<'os> {
         };
         unsafe { sys::dmu_buf_rele(db, tag_ptr(&tag)) };
         res
+    }
+
+    /// Change the data block size of `object` to `block_size`, and its
+    /// indirect block size to `1 << indirect_shift` (0 keeps it)
+    /// (`dmu_object_set_blocksize`). This is how the ZPL grows the single
+    /// block of a small file up to the `recordsize`.
+    ///
+    /// Only possible while the object has at most one block (block 0), and
+    /// for the indirect size, while it has no indirect blocks: otherwise
+    /// `ENOTSUP`. Declared with a write hold that covers offset 0, since
+    /// block 0 is resized. ZAPs (whose block size is part of their format)
+    /// are refused.
+    pub fn set_block_size(
+        &mut self,
+        object: u64,
+        block_size: u32,
+        indirect_shift: u8,
+    ) -> Result<()> {
+        const OP: &str = "dmu_object_set_blocksize";
+        let ok = self.holds.iter().any(|h| match *h {
+            Hold::Write {
+                target,
+                offset,
+                len,
+            } => self.target_ok(object, target) && covers(offset, len, 0, 1),
+            _ => false,
+        });
+        self.require(OP, ok, || format!("write at offset 0 of object {object}"))?;
+        check_block_size(OP, block_size)?;
+        let max = unsafe { sys::spa_maxblocksize(sys::dmu_objset_spa(self.os.raw())) } as u64;
+        if u64::from(block_size) > max {
+            return Err(Error::invalid(
+                OP,
+                format!("{block_size} is larger than this pool's maximum block size {max}"),
+            ));
+        }
+        if indirect_shift != 0
+            && !(MIN_INDIRECT_SHIFT..=MAX_INDIRECT_SHIFT).contains(&indirect_shift)
+        {
+            return Err(Error::invalid(
+                OP,
+                format!(
+                    "indirect_shift must be 0 or {MIN_INDIRECT_SHIFT}..={MAX_INDIRECT_SHIFT}, \
+                     got {indirect_shift}"
+                ),
+            ));
+        }
+        let info = self.os.object_info(object)?;
+        if info.object_type.is_zap() || info.object_type.is_sa_internal() {
+            return Err(Error::invalid(
+                OP,
+                format!("object {object} is a {:?}", info.object_type),
+            ));
+        }
+        // Block 0 is reallocated: no borrowed dbuf bytes may be live.
+        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        check(OP, unsafe {
+            sys::dmu_object_set_blocksize(
+                self.os.raw(),
+                object,
+                u64::from(block_size),
+                c_int::from(indirect_shift),
+                self.tx.as_ptr(),
+            )
+        })
+    }
+
+    /// Set the checksum algorithm of `object`'s future writes
+    /// (`dmu_object_set_checksum`), overriding the objset's `checksum`
+    /// property; [`Checksum::INHERIT`] goes back to it. Blocks already
+    /// written keep theirs: the algorithm is recorded in each block pointer.
+    ///
+    /// libzpool only accepts the algorithms older send streams can carry:
+    /// `inherit`, `on`, `off`, `fletcher2`, `fletcher4` and `sha256`. Refused
+    /// in encrypted objsets, whose MACs live in the checksum. Declared with
+    /// a write or bonus hold on the object (the dnode is dirtied).
+    pub fn set_checksum(&mut self, object: u64, checksum: Checksum) -> Result<()> {
+        const OP: &str = "dmu_object_set_checksum";
+        self.require_dnode_hold(OP, object)?;
+        const OK: &[u32] = &[
+            sys::ZIO_CHECKSUM_INHERIT,
+            sys::ZIO_CHECKSUM_ON,
+            sys::ZIO_CHECKSUM_OFF,
+            sys::ZIO_CHECKSUM_FLETCHER_2,
+            sys::ZIO_CHECKSUM_FLETCHER_4,
+            sys::ZIO_CHECKSUM_SHA256,
+        ];
+        if !OK.contains(&u32::from(checksum.0)) {
+            return Err(Error::invalid(
+                OP,
+                format!("{} cannot be set on an object", checksum.name()),
+            ));
+        }
+        if self.os.is_encrypted() {
+            return Err(Error::invalid(OP, "the objset is encrypted"));
+        }
+        unsafe {
+            sys::dmu_object_set_checksum(self.os.raw(), object, checksum.0, self.tx.as_ptr())
+        };
+        Ok(())
+    }
+
+    /// Set the compression algorithm of `object`'s future writes
+    /// (`dmu_object_set_compress`), overriding the objset's `compression`
+    /// property; [`Compression::INHERIT`] goes back to it.
+    ///
+    /// libzpool only accepts the algorithms older send streams can carry:
+    /// `inherit`, `on`, `off`, `lzjb`, `gzip-1` to `gzip-9` and `zle`. Not
+    /// `lz4` nor `zstd`. Declared with a write or bonus hold on the object.
+    pub fn set_compression(&mut self, object: u64, compression: Compression) -> Result<()> {
+        const OP: &str = "dmu_object_set_compress";
+        self.require_dnode_hold(OP, object)?;
+        let c = u32::from(compression.0);
+        if c >= sys::ZIO_COMPRESS_LZ4 || c == sys::ZIO_COMPRESS_EMPTY {
+            return Err(Error::invalid(
+                OP,
+                format!("{} cannot be set on an object", compression.name()),
+            ));
+        }
+        unsafe {
+            sys::dmu_object_set_compress(self.os.raw(), object, compression.0, self.tx.as_ptr())
+        };
+        Ok(())
+    }
+
+    /// A write or bonus hold on `object`, which must still exist.
+    fn require_dnode_hold(&self, op: &'static str, object: u64) -> Result<()> {
+        let ok = self.holds.iter().any(|h| match *h {
+            Hold::Write { target, .. } | Hold::Bonus(target) => self.target_ok(object, target),
+            _ => false,
+        });
+        self.require(op, ok, || format!("write or bonus of object {object}"))?;
+        let info = self.os.object_info(object)?;
+        if info.object_type.is_sa_internal() {
+            return Err(Error::invalid(
+                op,
+                format!("object {object} is a {:?}", info.object_type),
+            ));
+        }
+        Ok(())
     }
 
     /// Modify the block of `object` that contains `offset` in place: `f`

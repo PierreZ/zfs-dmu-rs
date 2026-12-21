@@ -130,6 +130,23 @@ impl BlockPointer {
 pub struct Checksum(pub u8);
 
 impl Checksum {
+    /// Inherit the objset's `checksum` property (the default for objects).
+    pub const INHERIT: Checksum = Checksum(sys::ZIO_CHECKSUM_INHERIT as u8);
+    /// `fletcher4`, the default `checksum=on`.
+    pub const FLETCHER4: Checksum = Checksum(sys::ZIO_CHECKSUM_FLETCHER_4 as u8);
+    /// `sha256`.
+    pub const SHA256: Checksum = Checksum(sys::ZIO_CHECKSUM_SHA256 as u8);
+    /// No checksum at all.
+    pub const OFF: Checksum = Checksum(sys::ZIO_CHECKSUM_OFF as u8);
+
+    /// The algorithm `zfs get checksum` calls `name`, if any.
+    pub fn from_name(name: &str) -> Option<Checksum> {
+        (0..=u8::MAX)
+            .map(Checksum)
+            .take_while(|c| c.name() != "unknown")
+            .find(|c| c.name() == name)
+    }
+
     /// The name `zfs get checksum` would print.
     pub fn name(self) -> &'static str {
         const NAMES: &[&str] = &[
@@ -158,6 +175,19 @@ impl Checksum {
 pub struct Compression(pub u8);
 
 impl Compression {
+    /// Inherit the objset's `compression` property (the default for objects).
+    pub const INHERIT: Compression = Compression(sys::ZIO_COMPRESS_INHERIT as u8);
+    /// No compression.
+    pub const OFF: Compression = Compression(sys::ZIO_COMPRESS_OFF as u8);
+
+    /// The algorithm `zfs get compression` calls `name`, if any.
+    pub fn from_name(name: &str) -> Option<Compression> {
+        (0..=u8::MAX)
+            .map(Compression)
+            .take_while(|c| c.name() != "unknown")
+            .find(|c| c.name() == name)
+    }
+
     /// The name `zfs get compression` would print.
     pub fn name(self) -> &'static str {
         const NAMES: &[&str] = &[
