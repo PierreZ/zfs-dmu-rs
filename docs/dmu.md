@@ -527,6 +527,42 @@ The snapshot cannot be destroyed while a clone depends on it.
 takes over the snapshot (and those before it), and the old origin becomes
 the clone. This is how you "keep" a clone and drop the original.
 
+### Send streams
+
+*Example: [`replicate`](../crates/zfs-dmu/examples/replicate.rs).*
+
+`zfs send` is a DMU feature (`dmu_send.c`): it walks a snapshot's block tree
+(`traverse_dataset`, from the base snapshot's txg for an incremental) and
+writes a stream of records: `BEGIN`, then per object an `OBJECT` record (its
+dnode: type, block size, bonus buffer) followed by `WRITE` / `FREE` records
+for its data, `FREEOBJECTS` for ranges of unallocated object numbers, and
+`END`. Each record is a 312-byte `dmu_replay_record_t`, some followed by a
+payload. With the `-Lec` flags, which this crate always uses, large blocks,
+compressed blocks and embedded block pointers are sent as they are stored,
+with no decompression. `zfs receive` (`dmu_recv.c`) replays the records in a
+new dataset, or in a clone of the base snapshot that is swapped in at the
+end, and creates the snapshot.
+
+In this crate, `Pool::send("ds@snap", Some("ds@base"), &mut impl Write)`
+produces a stream and `Pool::receive("ds@snap", path)` consumes one, without
+the ioctl layer. The example replicates a dataset to a second pool and
+decodes the incremental stream:
+
+```text
+OBJECT          object 2 type 0x80 blksz 131072 bonus 0 B dnode 512 B
+FREE            object 2 offset 4194304 length to the end
+WRITE           object 2 offset 1048576 size 131072
+FREEOBJECTS     objects 4..+1
+OBJECT          object 5 type 0x80 blksz 131072 bonus 0 B dnode 512 B
+WRITE           object 5 offset 0 size 131072 (sent compressed: 1024 B)
+```
+
+Rewriting 64 KiB of a 4 MiB object sends one 128 KiB block, because the
+block is the unit. A deleted object becomes a `FREEOBJECTS` range. An
+incremental receive needs the destination to still be at the base snapshot:
+if it changed (or got a later snapshot), `dmu_recv_begin` fails with
+`ETXTBSY`, and `zfs receive -F` would roll it back first.
+
 ## 8. The ZAP
 
 *Examples: [`kv`](../crates/zfs-dmu/examples/kv.rs) and
@@ -698,6 +734,8 @@ Limits:
 | `dmu_object_alloc` | `Tx::create_object(_with)` | Needs `hold_new_object` |
 | `dmu_object_alloc_dnsize` | `Tx::create_object_dnsize` | Large dnodes, bonus up to `max_bonus_len(size)` |
 | `dsl_props_set` / `dsl_prop_get_integer` | `Pool::set_property` / `Pool::property` | Allowlist in `SETTABLE_PROPERTIES`, values validated |
+| `dmu_send` | `Pool::send(snap, from, &mut impl Write)` | Like `zfs send -Lec`, full or incremental |
+| `dmu_recv_begin` / `dmu_recv_stream` / `dmu_recv_end` | `Pool::receive(snap, path)` | Like `zfs receive` (no `-F`) |
 | `spa_get_stats` (vdev tree + `vdev_stat_t`) | `Pool::vdev_tree` → `VdevStatus` | State, read/write/checksum errors, self-healed bytes |
 | `spa_scan(POOL_SCAN_SCRUB)` / `spa_scan_get_stats` | `Pool::scrub`, `scan_status`, `wait_scan` | `wait_scan` forces txg syncs |
 | `metaslab_class_get_alloc`, `ddt_get_pool_dedup_ratio` | `Pool::allocated_bytes`, `Pool::dedup_ratio_percent` | Pool-wide, as of the last synced txg |

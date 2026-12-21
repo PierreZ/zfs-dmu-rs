@@ -60,6 +60,7 @@ mod objset;
 mod pool;
 mod props;
 mod runtime;
+mod send;
 mod tx;
 mod types;
 pub mod zap;

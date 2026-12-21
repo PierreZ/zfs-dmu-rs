@@ -1113,3 +1113,57 @@ fn mirror_self_heals_and_scrub_repairs() {
     drop(os);
     pool.destroy().unwrap();
 }
+
+#[test]
+fn send_and_receive_full_and_incremental() {
+    let (dir, src) = fresh_pool("send-src");
+    let (_dir2, dst) = fresh_pool("send-dst");
+    src.create_objset("os").unwrap();
+    let os = src.open_objset("os").unwrap();
+    let v1 = noise(300_000, 5);
+    let obj = new_object_with(&os, &v1, 4096);
+    src.snapshot("os", "s1").unwrap();
+    overwrite(&os, obj, 8192, &[7; 4096]);
+    src.snapshot("os", "s2").unwrap();
+    drop(os);
+
+    let full = dir.path().join("full.zstream");
+    let incr = dir.path().join("incr.zstream");
+    let n_full = src
+        .send("os@s1", None, &mut std::fs::File::create(&full).unwrap())
+        .unwrap();
+    let n_incr = src
+        .send(
+            "os@s2",
+            Some("os@s1"),
+            &mut std::fs::File::create(&incr).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(n_full, std::fs::metadata(&full).unwrap().len());
+    assert!(n_full > v1.len() as u64);
+    assert!(n_incr < 64 << 10, "incremental is small: {n_incr}");
+
+    // Bad names and wrong order fail cleanly.
+    let mut sink = Vec::new();
+    assert_eq!(src.send("os", None, &mut sink).unwrap_err().errno(), 22);
+    assert!(src.send("os@nope", None, &mut sink).is_err());
+    assert!(dst.receive("copy@s2", &incr).is_err(), "no base yet");
+    assert!(dst.receive("copy@x", dir.path().join("missing")).is_err());
+
+    dst.receive("copy@s1", &full).unwrap();
+    dst.receive("copy@s2", &incr).unwrap();
+    let s1 = dst.open_objset_readonly("copy@s1").unwrap();
+    assert_eq!(s1.read_vec(obj, 0, v1.len()).unwrap(), v1);
+    drop(s1);
+    let copy = dst.open_objset("copy").unwrap();
+    let mut v2 = v1.clone();
+    v2[8192..8192 + 4096].fill(7);
+    assert_eq!(copy.read_vec(obj, 0, v2.len()).unwrap(), v2);
+    assert!(
+        copy.object_info(zfs_dmu::ROOT_ZAP)
+            .unwrap()
+            .object_type
+            .is_zap(),
+        "the root ZAP came along"
+    );
+}

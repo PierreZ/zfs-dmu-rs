@@ -27,3 +27,12 @@
 #include <zfs_prop.h>
 #include <sys/metaslab.h>
 #include <sys/ddt.h>
+#include <sys/zfs_file.h>
+#include <sys/dmu_send.h>
+/*
+ * dmu_replay_record_t (a send stream record) is defined in sys/zfs_ioctl.h,
+ * which is not installed. We only pass records through as bytes, so an
+ * incomplete type is enough.
+ */
+typedef struct dmu_replay_record dmu_replay_record_t;
+#include <sys/dmu_recv.h>
