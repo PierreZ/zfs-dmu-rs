@@ -29,6 +29,13 @@ pub enum Layout {
     Stripe,
     /// One top-level mirror holding every vdev.
     Mirror,
+    /// One top-level RAID-Z vdev holding every vdev, with `parity` (1 to 3)
+    /// disks' worth of parity: any `parity` disks can fail. Needs at least
+    /// `parity + 1` vdevs.
+    Raidz {
+        /// 1 (`raidz1`), 2 (`raidz2`) or 3 (`raidz3`).
+        parity: u8,
+    },
 }
 
 /// An imported storage pool.
@@ -565,6 +572,20 @@ pub(crate) fn vdev_root<P: AsRef<Path>>(
     if layout == Layout::Mirror && vdevs.len() < 2 {
         return Err(Error::invalid(op, "a mirror needs at least two vdevs"));
     }
+    if let Layout::Raidz { parity } = layout {
+        if !(1..=3).contains(&parity) {
+            return Err(Error::invalid(
+                op,
+                format!("RAID-Z parity must be 1 to 3, got {parity}"),
+            ));
+        }
+        if vdevs.len() < usize::from(parity) + 1 {
+            return Err(Error::invalid(
+                op,
+                format!("raidz{parity} needs at least {} vdevs", parity + 1),
+            ));
+        }
+    }
 
     let leaves = vdevs
         .iter()
@@ -579,6 +600,14 @@ pub(crate) fn vdev_root<P: AsRef<Path>>(
             mirror.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
             mirror.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &leaves);
             vec![mirror]
+        }
+        Layout::Raidz { parity } => {
+            let raidz = NvList::new();
+            raidz.add_str(sys::ZPOOL_CONFIG_TYPE, cstr(sys::VDEV_TYPE_RAIDZ));
+            raidz.add_u64(sys::ZPOOL_CONFIG_NPARITY, u64::from(parity));
+            raidz.add_u64(sys::ZPOOL_CONFIG_IS_LOG, 0);
+            raidz.add_nvlist_array(sys::ZPOOL_CONFIG_CHILDREN, &leaves);
+            vec![raidz]
         }
     };
     let root = NvList::new();

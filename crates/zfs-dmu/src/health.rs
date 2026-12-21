@@ -170,6 +170,16 @@ impl Pool {
     /// The vdev tree with its state and error counters, as `zpool status`
     /// shows it (`spa_get_stats`).
     pub fn vdev_tree(&self) -> Result<VdevStatus> {
+        self.with_vdev_tree_nvlist(|tree| unsafe { vdev_status(tree) })
+    }
+
+    /// Run `f` on the `vdev_tree` nvlist of the pool's current config
+    /// (`spa_get_stats`): the stats libzpool fills in there are gathered
+    /// under the config lock.
+    pub(crate) fn with_vdev_tree_nvlist<T>(
+        &self,
+        f: impl FnOnce(*mut sys::nvlist_t) -> T,
+    ) -> Result<T> {
         let mut config: *mut sys::nvlist_t = ptr::null_mut();
         let name = std::ffi::CString::new(self.name()).expect("validated pool name");
         check("spa_get_stats", unsafe {
@@ -178,13 +188,9 @@ impl Pool {
         let out = unsafe {
             let mut tree: *mut sys::nvlist_t = ptr::null_mut();
             let rc = sys::nvlist_lookup_nvlist(config, key(sys::ZPOOL_CONFIG_VDEV_TREE), &mut tree);
-            let st = if rc == 0 {
-                Some(vdev_status(tree))
-            } else {
-                None
-            };
+            let out = if rc == 0 { Some(f(tree)) } else { None };
             sys::nvlist_free(config);
-            st
+            out
         };
         out.ok_or_else(|| crate::Error::from_errno("spa_get_stats", 2))
     }
