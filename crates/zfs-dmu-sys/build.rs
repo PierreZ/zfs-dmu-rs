@@ -84,6 +84,7 @@ fn main() {
         .allowlist_type("zio_checksum|zio_compress|bp_embedded_type_t")
         // TXG.
         .allowlist_function("txg_wait_(synced|open|callbacks)")
+        .allowlist_var("zfs_(dirty_data_max|delay_min_dirty_percent|delay_scale|txg_timeout)")
         // DMU proper.
         .allowlist_function("dmu_.*")
         .allowlist_type("dmu_.*")
