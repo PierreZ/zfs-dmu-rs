@@ -478,6 +478,50 @@ impl<'pool> Objset<'pool> {
         ZapEntries::new(self.raw(), zap)
     }
 
+    /// Free `len` bytes at `offset` of a data object, however large the
+    /// range (`dmu_free_long_range`). Unlike [`Tx::free_range`](crate::Tx::free_range),
+    /// this runs its own transactions, one chunk of level-1 blocks at a
+    /// time: a free over a huge range of a sparse object reserves too much to
+    /// ever be assigned as a single transaction. Not atomic: a crash can
+    /// leave part of the range freed.
+    pub fn free_long_range(&self, object: u64, offset: u64, len: u64) -> Result<()> {
+        const OP: &str = "dmu_free_long_range";
+        self.check_long_free(OP, object, false)?;
+        let _guard = self.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        check(OP, unsafe {
+            sys::dmu_free_long_range(self.raw(), object, offset, len)
+        })
+    }
+
+    /// Free an object and all its data, however large
+    /// (`dmu_free_long_object`): the data goes in chunks, in transactions of
+    /// its own, then the object itself. Use it instead of
+    /// [`Tx::free_object`](crate::Tx::free_object) for objects too big or too
+    /// sparse to free in one transaction. Works on ZAPs too.
+    pub fn destroy_object(&self, object: u64) -> Result<()> {
+        const OP: &str = "dmu_free_long_object";
+        self.check_long_free(OP, object, true)?;
+        let _guard = self.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        check(OP, unsafe { sys::dmu_free_long_object(self.raw(), object) })
+    }
+
+    fn check_long_free(&self, op: &'static str, object: u64, zap_ok: bool) -> Result<()> {
+        if self.readonly {
+            return Err(Error::from_errno(op, 30 /* EROFS */));
+        }
+        crate::tx::check_object(op, object)?;
+        let info = self
+            .object_info(object)
+            .map_err(|e| e.with_detail(format!("object {object}")))?;
+        if !zap_ok && info.object_type.is_zap() {
+            return Err(Error::invalid(
+                op,
+                format!("object {object} is a ZAP: use destroy_object or the zap_* calls"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Wait until every transaction committed so far on this pool is on
     /// disk (`txg_wait_synced(pool, 0)`).
     pub fn sync(&self) {

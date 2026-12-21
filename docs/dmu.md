@@ -899,6 +899,7 @@ Limits:
 | `zap_create` | `Tx::create_zap` | Needs `hold_new_zap` |
 | `dmu_write` | `Tx::write` | Checked against write holds |
 | `dmu_free_range` / `dmu_object_free` | `Tx::free_range` / `Tx::free_object` | Checked against free holds |
+| `dmu_free_long_range` / `dmu_free_long_object` | `Objset::free_long_range` / `Objset::destroy_object` | Own transactions, chunked, not atomic |
 | `dmu_bonus_hold` + `dmu_buf_will_dirty` | `Tx::write_bonus`, `Objset::read_bonus` | |
 | `zap_add` / `zap_update` / `zap_remove` | `Tx::zap_add_u64`, `zap_update_*`, `zap_remove` | Checked against ZAP holds |
 | `zap_lookup` / `zap_length` / `zap_count` / `zap_cursor_*` | `Objset::zap_lookup_*`, `zap_value_info`, `zap_count`, `zap_entries` | |
@@ -944,8 +945,12 @@ bindings).
   quiescing txgs, except what the intent log replays.
 - **Block size matters.** Random small writes into 128 KiB blocks turn into
   read-modify-write of whole blocks. Pick the block size per object.
-- **Big frees take several transactions.** Free in ranges below
-  `MAX_ACCESS`, in `netfree` transactions.
+- **Big frees take several transactions.** A free hold reserves memory for
+  the level-1 blocks of its range, so a huge or very sparse object may not
+  be freeable in one transaction. `dmu_free_long_range` and
+  `dmu_free_long_object` (`Objset::free_long_range`, `Objset::destroy_object`)
+  do the work in chunks, each in its own `netfree` transaction, the way the
+  ZPL deletes large files. They are not atomic.
 - **Object numbers are reused.** After `free_object`, a later allocation can
   return the same number. Keep references in ZAPs consistent within the same
   transaction, as the `kv` and `tree` examples do.

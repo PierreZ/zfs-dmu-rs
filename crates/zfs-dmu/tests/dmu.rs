@@ -1799,3 +1799,205 @@ fn random_api_misuse_never_aborts() {
     let _ = os.commit_log();
     eprintln!("{failed_assigns} refused assigns, {oks}/{ops} operations succeeded");
 }
+
+/// Like `random_api_misuse_never_aborts`, but every operation comes with
+/// exactly the holds it needs, so nearly all of them reach libzpool: writes
+/// at extreme offsets (deep, sparse block trees), unaligned frees across
+/// levels, bonus buffers of every size, long ZAP keys, object reuse.
+/// Written data is read back.
+#[test]
+fn random_valid_operations_never_abort() {
+    let seed = seed();
+    eprintln!("random_valid_operations_never_abort: ZFS_DMU_TEST_SEED={seed}");
+    let mut rng = Rng(seed ^ 0x2545f4914f6cdd1d);
+    let (_dir, pool) = fresh_pool("validops");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let mut objs: Vec<u64> = Vec::new();
+    let mut zaps: Vec<u64> = vec![ROOT_ZAP];
+    let log = std::env::var_os("FUZZ_LOG").is_some();
+    let (mut ops, mut oks) = (0u32, 0u32);
+    let offset = |rng: &mut Rng| match rng.below(8) {
+        0 => (1u64 << rng.below(63)) - rng.below(4096).min(1),
+        1 => rng.below(1 << 40),
+        _ => rng.below(1 << 24),
+    };
+    for _ in 0..1500 {
+        let kind = if objs.is_empty() { 0 } else { rng.below(9) };
+        let obj = objs
+            .get(rng.below(objs.len().max(1) as u64) as usize)
+            .copied();
+        let zap = zaps[rng.below(zaps.len() as u64) as usize];
+        if log {
+            eprintln!("kind {kind} obj {obj:?} zap {zap}");
+        }
+        let mut b = os.tx();
+        let r: zfs_dmu::Result<()> = match kind {
+            0 => {
+                let bs = 1u32 << (9 + rng.below(9));
+                let bonus = rng.below(321) as u16;
+                b.hold_new_object();
+                b.assign().and_then(|mut tx| {
+                    let o = tx.create_object_with(ObjectType::UINT8_DATA, bs, bonus)?;
+                    objs.push(o);
+                    tx.commit();
+                    Ok(())
+                })
+            }
+            1 | 2 => {
+                let o = obj.unwrap();
+                let off = offset(&mut rng);
+                let len = rng.below(200_000) + 1;
+                let off = off.min(u64::MAX - len);
+                b.hold_write(o, off, len);
+                let data: Vec<u8> = (0..len).map(|i| (i as u8) ^ 0x5a).collect();
+                b.assign().and_then(|mut tx| {
+                    if log {
+                        eprintln!("  write {o} at {off} len {len}");
+                    }
+                    tx.write(o, off, &data)?;
+                    tx.commit();
+                    let back = os.read_vec(o, off, len as usize)?;
+                    assert!(back == data, "seed {seed}: read back differs");
+                    Ok(())
+                })
+            }
+            3 => {
+                let o = obj.unwrap();
+                let off = offset(&mut rng);
+                let len = match rng.below(3) {
+                    0 => OBJECT_END,
+                    1 => rng.below(1 << 30) + 1,
+                    _ => rng.below(300_000) + 1,
+                };
+                let len = if len == OBJECT_END {
+                    len
+                } else {
+                    len.min(u64::MAX - off)
+                };
+                if rng.below(3) == 0 {
+                    drop(b);
+                    os.free_long_range(o, off, len)
+                } else {
+                    b.hold_free(o, off, len);
+                    b.assign().and_then(|mut tx| {
+                        if log {
+                            eprintln!("  free {o} at {off} len {len}");
+                        }
+                        tx.free_range(o, off, len)?;
+                        tx.commit();
+                        Ok(())
+                    })
+                }
+            }
+            4 => {
+                let o = obj.unwrap();
+                drop(b);
+                // Sparse objects with blocks at extreme offsets cannot be
+                // freed in one transaction: destroy_object chunks the work.
+                let r = if rng.below(2) == 0 {
+                    os.destroy_object(o)
+                } else {
+                    let mut b = os.tx();
+                    b.hold_free(o, 0, OBJECT_END);
+                    b.assign().and_then(|mut tx| {
+                        tx.free_object(o)?;
+                        tx.commit();
+                        Ok(())
+                    })
+                };
+                if r.is_ok() {
+                    objs.retain(|&x| x != o);
+                }
+                r
+            }
+            5 => {
+                let o = obj.unwrap();
+                b.hold_bonus(o);
+                let n = rng.below(321) as usize;
+                b.assign().and_then(|mut tx| {
+                    tx.write_bonus(o, &vec![9; n])?;
+                    tx.commit();
+                    Ok(())
+                })
+            }
+            6 => {
+                let key = if rng.below(4) == 0 {
+                    "k".repeat(rng.below(255) as usize + 1)
+                } else {
+                    format!("key{}", rng.below(3000))
+                };
+                b.hold_zap(zap, true, Some(&key));
+                let v = rng.next();
+                let blob = vec![7u8; rng.below(9000) as usize];
+                b.assign().and_then(|mut tx| {
+                    if rng.below(2) == 0 {
+                        tx.zap_update_u64(zap, &key, v)?;
+                    } else {
+                        tx.zap_update_bytes(zap, &key, &blob)?;
+                    }
+                    tx.commit();
+                    Ok(())
+                })
+            }
+            7 => {
+                let key = format!("key{}", rng.below(3000));
+                b.hold_zap(zap, false, Some(&key));
+                b.assign().map(|mut tx| {
+                    let _ = tx.zap_remove(zap, &key);
+                    tx.commit();
+                })
+            }
+            _ => {
+                b.hold_new_zap();
+                b.assign().and_then(|mut tx| {
+                    zaps.push(tx.create_zap(ObjectType::ZAP_DATA)?);
+                    tx.commit();
+                    Ok(())
+                })
+            }
+        };
+        ops += 1;
+        oks += r.is_ok() as u32;
+        if log {
+            if let Err(e) = &r {
+                eprintln!("  -> {e}");
+            }
+        }
+        if rng.below(50) == 0 {
+            os.sync();
+        }
+    }
+    eprintln!("{oks}/{ops} operations succeeded");
+}
+
+#[test]
+fn long_frees_and_destroy_object() {
+    let (_dir, pool) = fresh_pool("longfree");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    // 512-byte blocks and data at 1 EiB: a deep, almost empty block tree.
+    let obj = {
+        let mut tx = os.tx();
+        tx.hold_new_object();
+        let mut tx = tx.assign().unwrap();
+        let o = tx
+            .create_object_with(ObjectType::UINT8_DATA, 512, 0)
+            .unwrap();
+        tx.commit();
+        o
+    };
+    for off in [0u64, 1 << 30, 1 << 60] {
+        overwrite(&os, obj, off, b"far away");
+    }
+    assert!(os.object_info(obj).unwrap().indirection >= 6);
+    // The long variants chunk the work into transactions of their own.
+    os.free_long_range(obj, 1, 1 << 40).unwrap();
+    assert_eq!(os.read_vec(obj, 0, 8).unwrap(), b"f\0\0\0\0\0\0\0");
+    assert_eq!(os.read_vec(obj, 1 << 60, 8).unwrap(), b"far away");
+    os.destroy_object(obj).unwrap();
+    assert!(!os.exists(obj).unwrap());
+    // Guards: reserved numbers, ZAP ranges.
+    assert!(os.destroy_object(0).is_err());
+    assert!(os.free_long_range(ROOT_ZAP, 0, 10).is_err());
+}
