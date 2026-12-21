@@ -3152,3 +3152,75 @@ fn allocation_classes() {
     drop(os);
     pool.destroy().unwrap();
 }
+
+#[test]
+fn draid_distributed_spare_rebuild() {
+    use zfs_dmu::Layout;
+    let dir = tempfile::tempdir().unwrap();
+    let disks: Vec<_> = (0..7)
+        .map(|i| Pool::create_file_vdev(dir.path().join(format!("d{i}")), VDEV_SIZE).unwrap())
+        .collect();
+    let bad = Layout::Draid {
+        parity: 2,
+        data: 4,
+        spares: 2,
+    };
+    assert_eq!(
+        Pool::create_with_layout("dr-bad", &disks[..7], bad)
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    assert_eq!(
+        Pool::create_with_layout(
+            "dr-bad",
+            &disks,
+            Layout::Draid {
+                parity: 0,
+                data: 4,
+                spares: 1
+            }
+        )
+        .unwrap_err()
+        .errno(),
+        22
+    );
+    let pool = Pool::create_with_layout(
+        "dr-test",
+        &disks,
+        Layout::Draid {
+            parity: 2,
+            data: 3,
+            spares: 1,
+        },
+    )
+    .unwrap();
+    let tree = pool.vdev_tree().unwrap();
+    assert_eq!(tree.children[0].kind, "draid");
+    pool.create_objset("os").unwrap();
+    let data = noise(16 << 20, 8);
+    let obj = new_object_with(&pool.open_objset("os").unwrap(), &data, 131072);
+    pool.sync();
+    assert!(pool.rebuild_status().is_none());
+
+    pool.offline(&disks[3], false).unwrap();
+    assert_eq!(
+        pool.replace_with_distributed_spare(&disks[3], 1)
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    pool.replace_with_distributed_spare(&disks[3], 0).unwrap();
+    let st = pool.wait_rebuild().unwrap();
+    assert_eq!(st.state, "complete");
+    assert!(st.scanned >= 16 << 20);
+    pool.wait_scan();
+    assert_eq!(
+        pool.open_objset("os")
+            .unwrap()
+            .read_vec(obj, 0, data.len())
+            .unwrap(),
+        data
+    );
+    pool.destroy().unwrap();
+}

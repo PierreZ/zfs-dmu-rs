@@ -64,6 +64,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`reflink`](crates/zfs-dmu/examples/reflink.rs) | Block cloning (`cp --reflink`) through the BRT: free copies, partial restores from a snapshot, the rules |
 | [`layout`](crates/zfs-dmu/examples/layout.rs) | Per-object block size, indirect block size, checksum and compression, and what each choice costs |
 | [`raidz`](crates/zfs-dmu/examples/raidz.rs) | RAID-Z: parity cost per block size, two lost disks, expansion with a fifth disk |
+| [`draid`](crates/zfs-dmu/examples/draid.rs) | dRAID: distributed spares and sequential rebuilds, compared with a RAID-Z resilver |
 | [`classes`](crates/zfs-dmu/examples/classes.rs) | Allocation classes: metadata and small blocks on a special vdev, synchronous writes on a log vdev, `sync=disabled` |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 

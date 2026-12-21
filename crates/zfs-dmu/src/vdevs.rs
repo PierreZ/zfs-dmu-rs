@@ -272,7 +272,7 @@ impl Pool {
     }
 
     /// GUID of the leaf vdev at `path`.
-    fn leaf_guid(&self, op: &'static str, path: &Path) -> Result<u64> {
+    pub(crate) fn leaf_guid(&self, op: &'static str, path: &Path) -> Result<u64> {
         let abs = std::path::absolute(path)
             .map_err(|e| Error::from_errno(op, e.raw_os_error().unwrap_or(22)))?;
         let want = abs.to_string_lossy();

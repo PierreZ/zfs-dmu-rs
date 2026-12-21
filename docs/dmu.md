@@ -165,6 +165,25 @@ in the example, 2.00x), and only new writes use the wider rows (3+2, 1.68x).
 The pool's capacity is still computed with the original ratio, so it
 under-reports the space actually gained.
 
+**dRAID.** *Example: [`draid`](../crates/zfs-dmu/examples/draid.rs), test
+`draid_distributed_spare_rebuild`.* dRAID (`Layout::Draid`,
+`vdev_draid.c`, OpenZFS 2.1) fixes the redundancy group width
+(`data + parity` sectors, padded to full width, so it pays more for small
+blocks than RAID-Z). It rotates the groups over every disk with a
+precomputed permutation, and reserves `spares` disks' worth of
+**distributed spare** space on all of them. Replacing a failed disk by a
+distributed spare (`draid<p>-<top>-<n>`,
+`Pool::replace_with_distributed_spare`) starts a **sequential rebuild**
+(`vdev_rebuild.c`, `Pool::wait_rebuild`): it copies allocated space in
+offset order, reading from and writing to every surviving disk at once,
+without walking the block tree or checking checksums. A scrub then follows
+automatically to verify them. A RAID-Z resilver writes everything to the
+one new disk instead: 15 MiB in the example, while the other disks write
+about 2 MiB each. The example shows that the spare really holds the failed
+disk's columns: with two more disks offline (three of seven gone, parity 2),
+the data still reads back. Replacing the failed disk with a new one later
+(`Pool::replace`) frees the spare again.
+
 **Allocation classes.** *Example:
 [`classes`](../crates/zfs-dmu/examples/classes.rs), test
 `allocation_classes`.* Each top-level vdev belongs to an allocation class
@@ -1175,6 +1194,7 @@ Limits:
 | `spa_vdev_attach` on a raidz vdev, `spa_raidz_expand_get_stats` | `Pool::expand_raidz`, `Pool::raidz_expansion`, `Pool::wait_raidz_expansion` | Stats read from the `spa_get_stats` config |
 | `spa_vdev_add` with `alloc_bias` / `is_log` | `Pool::add_class_vdevs(vdevs, layout, VdevClass)` | special, dedup or log; a log cannot be RAID-Z |
 | `metaslab_class_get_alloc(spa_{normal,special,dedup,log}_class)` | `Pool::class_allocated` | |
+| `spa_vdev_attach(replacing, rebuild)` with a `dspare` leaf, `vdev_rebuild_stat_t` | `Pool::replace_with_distributed_spare`, `Pool::rebuild_status`, `Pool::wait_rebuild` | Sequential rebuild, then an automatic scrub |
 | `spa_vdev_split_mirror` | `Pool::split(new_name)` | Last disk of each mirror; new pool returned imported |
 | `spa_checkpoint` / `spa_checkpoint_discard` / `spa_checkpoint_get_stats` | `Pool::checkpoint`, `Pool::discard_checkpoint`, `Pool::checkpoint_status` | Discard is asynchronous: `Pool::wait_checkpoint_discarded` |
 | `spa_import` with `ZFS_IMPORT_CHECKPOINT` | `Pool::import_rewind_to_checkpoint` | Consumes the checkpoint |
