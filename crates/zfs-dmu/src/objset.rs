@@ -36,6 +36,8 @@ pub struct Objset<'pool> {
     // borrower. Writes to object data take this exclusively for the
     // duration of the copy into the dbufs; borrowers take it shared.
     pub(crate) buf_lock: RwLock<()>,
+    // Objects that live transactions may write or free (block cloning).
+    pub(crate) writers: crate::bclone::Writers,
     // The intent log, open on every writable objset.
     pub(crate) zil: Option<crate::zil::Zil>,
     // System attributes registered with `sa_setup`.
@@ -96,6 +98,7 @@ impl<'pool> Objset<'pool> {
             encrypted,
             tag,
             buf_lock: RwLock::new(()),
+            writers: Default::default(),
             zil,
             sa: std::sync::Mutex::new(None),
             _pool: PhantomData,
@@ -491,6 +494,8 @@ impl<'pool> Objset<'pool> {
         const OP: &str = "dmu_free_long_range";
         self.check_long_free(OP, object, false)?;
         let _guard = self.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let mut writers = crate::bclone::WriterGuard::new(&self.writers);
+        writers.add(object);
         check(OP, unsafe {
             sys::dmu_free_long_range(self.raw(), object, offset, len)
         })
@@ -505,6 +510,8 @@ impl<'pool> Objset<'pool> {
         const OP: &str = "dmu_free_long_object";
         self.check_long_free(OP, object, true)?;
         let _guard = self.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let mut writers = crate::bclone::WriterGuard::new(&self.writers);
+        writers.add(object);
         check(OP, unsafe { sys::dmu_free_long_object(self.raw(), object) })
     }
 

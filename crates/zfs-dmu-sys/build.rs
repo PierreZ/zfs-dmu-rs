@@ -94,6 +94,11 @@ fn main() {
         .allowlist_var("DMU_.*")
         // (-1ULL) macros: bindgen types them as i32, we redefine them as u64.
         .blocklist_item("DMU_NEW_OBJECT|DMU_OBJECT_END")
+        // Block cloning (BRT): dnode holds for dmu_tx_hold_clone_by_dnode,
+        // and the pool-wide BRT counters. dnode_t's layout depends on
+        // ZFS_DEBUG: keep it opaque.
+        .allowlist_function("dnode_(hold|rele)|brt_get_(used|saved|ratio)|spa_feature_is_(enabled|active)")
+        .opaque_type("dnode|dnode_t")
         // ZAP.
         .allowlist_function("sa_(setup|handle_get|handle_destroy|lookup|update|remove|size|replace_all_by_template)")
         .allowlist_type("sa_attr_reg_t|sa_bulk_attr_t|sa_bswap_type_t|sa_handle_type_t")

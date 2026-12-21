@@ -29,7 +29,7 @@ tracked files.
   Symbols from such headers are declared by hand in `src/lib.rs`
   (`spa_config_path`).
 - `crates/zfs-dmu`: the safe API (`pool.rs`, `objset.rs`, `tx.rs`, `zap.rs`,
-  `blocks.rs`, `crypto.rs`, `sa.rs`, `datasets.rs`, `props.rs`, `health.rs`, `vdevs.rs`, `checkpoint.rs`, `tunables.rs`, `send.rs`, `zil.rs`, `types.rs`),
+  `blocks.rs`, `bclone.rs`, `crypto.rs`, `sa.rs`, `datasets.rs`, `props.rs`, `health.rs`, `vdevs.rs`, `checkpoint.rs`, `tunables.rs`, `send.rs`, `zil.rs`, `types.rs`),
   with tests in `tests/dmu.rs` and examples in `examples/`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.
@@ -71,6 +71,10 @@ tracked files.
   and arguments. A libzpool abort or hang it finds is a bug in the Rust
   checks: reproduce with `ZFS_DMU_TEST_SEED=<seed> FUZZ_LOG=1`, then fix it
   on the Rust side.
+- Block cloning (`bclone.rs`): `Tx::clone_range` refuses a source object
+  that another live transaction may write or free (`Objset::writers`,
+  registered by `hold_write`/`hold_free`/`hold_clone` and the long frees).
+  Any new call that frees or overwrites object data must register there.
 - Tests share one libzpool per process and run in parallel: every test needs
   a unique pool name (`fresh_pool` in `tests/dmu.rs`).
 

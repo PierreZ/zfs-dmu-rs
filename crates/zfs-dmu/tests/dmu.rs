@@ -1639,6 +1639,7 @@ fn random_api_misuse_never_aborts() {
     let pick_off = |rng: &mut Rng| match rng.below(16) {
         0 => u64::MAX - rng.below(1 << 20),
         1 => 1 << 60,
+        2 | 3 => rng.below(32) * 131072,
         _ => rng.below(1 << 22),
     };
     let pick_len = |rng: &mut Rng| match rng.below(16) {
@@ -1673,7 +1674,7 @@ fn random_api_misuse_never_aborts() {
                     pick_len(&mut rng),
                 )
             };
-            let kind = rng.below(10);
+            let kind = rng.below(11);
             if std::env::var_os("FUZZ_LOG").is_some() {
                 let info = os.object_info(o).ok().map(|i| {
                     (
@@ -1717,6 +1718,9 @@ fn random_api_misuse_never_aborts() {
                 }
                 8 => {
                     b.hold_new_sa_object();
+                }
+                9 => {
+                    b.hold_clone(o, off, len);
                 }
                 _ => {
                     b.mark_netfree();
@@ -1778,6 +1782,15 @@ fn random_api_misuse_never_aborts() {
                 9 => tx.zap_update_u64s(o, &pick_name(&mut rng), &vec![2; len % 2000]),
                 10 => tx.zap_update_bytes(o, &pick_name(&mut rng), &vec![3; len % 9000]),
                 11 => tx.zap_remove(o, &pick_name(&mut rng)),
+                12 => {
+                    let src = pick_obj(&mut rng, &known);
+                    let src_off = if rng.below(2) == 0 {
+                        off
+                    } else {
+                        pick_off(&mut rng)
+                    };
+                    tx.clone_range(&os, src, src_off, o, off, flen)
+                }
                 13 => {
                     let attrs: Vec<(zfs_dmu::SaAttr, Vec<u8>)> = (0..rng.below(4))
                         .map(|_| (sa[rng.below(4) as usize], sa_value(&mut rng)))
@@ -2555,4 +2568,305 @@ fn checkpoint_and_rewind() {
         data
     );
     pool.destroy().unwrap();
+}
+
+/// Clone `len` bytes in one transaction (the hold, then `clone_range`).
+fn clone(
+    dst: &zfs_dmu::Objset,
+    src: &zfs_dmu::Objset,
+    src_obj: u64,
+    src_off: u64,
+    dst_obj: u64,
+    dst_off: u64,
+    len: u64,
+) -> zfs_dmu::Result<()> {
+    let mut b = dst.tx();
+    b.hold_clone(dst_obj, dst_off, len);
+    let mut tx = b.assign()?;
+    tx.clone_range(src, src_obj, src_off, dst_obj, dst_off, len)
+}
+
+#[test]
+fn block_cloning() {
+    const BS: u32 = 128 << 10;
+    let (_dir, pool) = fresh_pool("bclone");
+    pool.create_objset("a").unwrap();
+    pool.create_objset("b").unwrap();
+    let a = pool.open_objset("a").unwrap();
+    let data = noise(4 << 20, 77);
+    let src = new_object_with(&a, &data, BS);
+    let dst = new_object_with(&a, &[0u8; 1], BS);
+    pool.sync();
+    let before = pool.allocated_bytes();
+    assert_eq!(pool.clone_stats().used, 0);
+
+    // Whole-object clone within the objset: same bytes, no new data.
+    clone(&a, &a, src, 0, dst, 0, data.len() as u64).unwrap();
+    pool.sync();
+    assert_eq!(a.read_vec(dst, 0, data.len()).unwrap(), data);
+    let stats = pool.clone_stats();
+    assert_eq!(stats.used, data.len() as u64);
+    assert_eq!(stats.saved, data.len() as u64);
+    assert_eq!(stats.ratio_percent, 200);
+    assert!(
+        pool.allocated_bytes() < before + (1 << 20),
+        "cloning copied data"
+    );
+
+    // Overwriting part of the clone leaves the source alone.
+    overwrite(&a, dst, 0, &[1u8; BS as usize]);
+    assert_eq!(a.read_vec(src, 0, data.len()).unwrap(), data);
+    assert_eq!(a.read_vec(dst, 0, 4).unwrap(), [1u8; 4]);
+
+    // Across objsets, and into a range past the end, and from a snapshot.
+    pool.snapshot("a", "s1").unwrap();
+    let b = pool.open_objset("b").unwrap();
+    let bdst = new_object_with(&b, &[0u8; 1], BS);
+    let snap = pool.open_objset_readonly("a@s1").unwrap();
+    clone(
+        &b,
+        &snap,
+        src,
+        u64::from(BS),
+        bdst,
+        8 * u64::from(BS),
+        u64::from(BS),
+    )
+    .unwrap();
+    pool.sync();
+    let back = b.read_vec(bdst, 8 * u64::from(BS), BS as usize).unwrap();
+    assert_eq!(back, &data[BS as usize..2 * BS as usize]);
+    drop(snap);
+
+    // Freeing the source keeps the clone's blocks alive.
+    {
+        let mut t = a.tx();
+        t.hold_free(src, 0, zfs_dmu::OBJECT_END);
+        let mut t = t.assign().unwrap();
+        t.free_object(src).unwrap();
+        t.commit_sync();
+    }
+    pool.sync();
+    assert_eq!(
+        a.read_vec(dst, u64::from(BS), data.len() - BS as usize)
+            .unwrap(),
+        &data[BS as usize..]
+    );
+
+    // Refusals, all before libzpool sees the call.
+    let fresh = new_object_with(&a, &noise(1 << 20, 5), BS);
+    // Written in a txg that has not synced: EAGAIN.
+    {
+        let mut t = a.tx();
+        t.hold_write(fresh, 0, 4096);
+        let mut t = t.assign().unwrap();
+        t.write(fresh, 0, &[9u8; 4096]).unwrap();
+        t.commit();
+    }
+    let e = clone(&a, &a, fresh, 0, dst, 0, u64::from(BS)).unwrap_err();
+    assert_eq!(e.errno(), 11, "{e}");
+    pool.sync();
+    clone(&a, &a, fresh, 0, dst, 0, u64::from(BS)).unwrap();
+    // Misaligned, overlapping, undeclared, mismatched block sizes.
+    assert_eq!(
+        clone(&a, &a, fresh, 4096, dst, 0, u64::from(BS))
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    assert_eq!(
+        clone(&a, &a, fresh, 0, fresh, 0, u64::from(BS))
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    {
+        let mut t = a.tx();
+        t.hold_clone(dst, 0, u64::from(BS));
+        let mut t = t.assign().unwrap();
+        let e = t.clone_range(&a, fresh, 0, dst, u64::from(BS), u64::from(BS));
+        assert_eq!(e.unwrap_err().errno(), 22);
+    }
+    let small = new_object_with(&a, &[0u8; 1], 4096);
+    assert_eq!(
+        clone(&a, &a, fresh, 0, small, 0, u64::from(BS))
+            .unwrap_err()
+            .errno(),
+        18
+    );
+    // Another live transaction may modify the source: EBUSY.
+    {
+        let mut other = a.tx();
+        other.hold_write(fresh, 0, 1);
+        assert_eq!(
+            clone(&a, &a, fresh, 0, dst, 0, u64::from(BS))
+                .unwrap_err()
+                .errno(),
+            16
+        );
+    }
+    clone(&a, &a, fresh, 0, dst, 0, u64::from(BS)).unwrap();
+    // A ZAP cannot be a source; a ZAP cannot be a destination.
+    assert_eq!(
+        clone(&a, &a, zfs_dmu::ROOT_ZAP, 0, dst, 0, u64::from(BS))
+            .unwrap_err()
+            .errno(),
+        22
+    );
+    assert_eq!(
+        clone(&a, &a, fresh, 0, zfs_dmu::ROOT_ZAP, 0, 512)
+            .unwrap_err()
+            .errno(),
+        22
+    );
+}
+
+#[test]
+fn block_cloning_and_encryption() {
+    let dir = tempfile::tempdir().unwrap();
+    let vdev = Pool::create_file_vdev(dir.path().join("vdev0"), VDEV_SIZE).unwrap();
+    let pool = Pool::create("bclone-crypt", std::slice::from_ref(&vdev)).unwrap();
+    let key = [3u8; zfs_dmu::WRAPPING_KEY_LEN];
+    pool.create_encrypted_objset("vault", zfs_dmu::Encryption::Aes256Gcm, &key)
+        .unwrap();
+    pool.create_objset("plain").unwrap();
+    let vault = pool.open_objset("vault").unwrap();
+    let plain = pool.open_objset("plain").unwrap();
+    let data = noise(1 << 20, 9);
+    let src = new_object_with(&vault, &data, 131072);
+    let dst = new_object_with(&vault, &[0u8; 1], 131072);
+    let pdst = new_object_with(&plain, &[0u8; 1], 131072);
+    pool.sync();
+    // Within the encrypted objset: fine.
+    clone(&vault, &vault, src, 0, dst, 0, 1 << 20).unwrap();
+    pool.sync();
+    assert_eq!(vault.read_vec(dst, 0, 1 << 20).unwrap(), data);
+    // Out of it: EXDEV.
+    assert_eq!(
+        clone(&plain, &vault, src, 0, pdst, 0, 1 << 20)
+            .unwrap_err()
+            .errno(),
+        18
+    );
+    drop((vault, plain));
+    pool.destroy().unwrap();
+}
+
+/// Random writes, frees and block clones between three objects, checked
+/// against an in-memory model, across syncs and reimports. Clones of
+/// blocks dirtied in the open txg exercise `EAGAIN`; writes over freshly
+/// cloned blocks exercise the BRT's pending-entry removal.
+#[test]
+fn block_cloning_against_model() {
+    const SPAN: u64 = 2 << 20;
+    const BS: u64 = 4096;
+    let seed = seed();
+    eprintln!("block_cloning_against_model: ZFS_DMU_TEST_SEED={seed}");
+    let mut rng = Rng(seed ^ 0xb10c);
+    let (dir, pool) = fresh_pool("bclone-model");
+    let name = pool.name().to_owned();
+    pool.create_objset("os").unwrap();
+    let mut pool = Some(pool);
+    let objs: Vec<u64> = {
+        let os = pool.as_ref().unwrap().open_objset("os").unwrap();
+        (0..3)
+            .map(|_| new_object_with(&os, &[0u8; 1], BS as u32))
+            .collect()
+    };
+    let mut model = vec![vec![0u8; SPAN as usize]; objs.len()];
+    let (mut clones, mut retried) = (0, 0);
+
+    for round in 0..6 {
+        let p = pool.as_ref().unwrap();
+        let os = p.open_objset("os").unwrap();
+        for _ in 0..80 {
+            let i = rng.below(3) as usize;
+            let obj = objs[i];
+            match rng.below(10) {
+                0..=2 => {
+                    let off = rng.below(SPAN);
+                    let len = rng.below((SPAN - off).min(100_000)) + 1;
+                    let byte = rng.next() as u8;
+                    let data: Vec<u8> = (0..len).map(|k| byte.wrapping_add(k as u8)).collect();
+                    let mut tx = os.tx();
+                    tx.hold_write(obj, off, len);
+                    let mut tx = tx.assign().unwrap();
+                    tx.write(obj, off, &data).unwrap();
+                    tx.commit();
+                    model[i][off as usize..(off + len) as usize].copy_from_slice(&data);
+                }
+                3 => {
+                    let off = rng.below(SPAN);
+                    let len = rng.below((SPAN - off).min(100_000)) + 1;
+                    let mut tx = os.tx();
+                    tx.hold_free(obj, off, len);
+                    let mut tx = tx.assign().unwrap();
+                    tx.free_range(obj, off, len).unwrap();
+                    tx.commit();
+                    model[i][off as usize..(off + len) as usize].fill(0);
+                }
+                4..=7 => {
+                    let j = rng.below(3) as usize;
+                    let blocks = SPAN / BS;
+                    let n = rng.below(blocks.min(64)) + 1;
+                    let so = rng.below(blocks - n + 1) * BS;
+                    let d = rng.below(blocks - n + 1) * BS;
+                    let len = n * BS;
+                    if i == j && so < d + len && d < so + len {
+                        continue;
+                    }
+                    let mut r = clone(&os, &os, objs[j], so, obj, d, len);
+                    if matches!(&r, Err(e) if e.errno() == 11) {
+                        retried += 1;
+                        os.sync();
+                        r = clone(&os, &os, objs[j], so, obj, d, len);
+                    }
+                    r.unwrap_or_else(|e| panic!("seed {seed}: clone failed: {e}"));
+                    clones += 1;
+                    let src = model[j][so as usize..(so + len) as usize].to_vec();
+                    model[i][d as usize..(d + len) as usize].copy_from_slice(&src);
+                }
+                8 => os.sync(),
+                _ => {
+                    let off = rng.below(SPAN);
+                    let len = rng.below((SPAN - off).min(300_000)) + 1;
+                    let got = os.read_vec(obj, off, len as usize).unwrap();
+                    assert!(
+                        got == model[i][off as usize..(off + len) as usize],
+                        "seed {seed}: mismatch in object {obj} at {off}+{len}"
+                    );
+                }
+            }
+        }
+        for (i, &obj) in objs.iter().enumerate() {
+            assert!(
+                os.read_vec(obj, 0, SPAN as usize).unwrap() == model[i],
+                "seed {seed}: object {obj} differs after round {round}"
+            );
+        }
+        drop(os);
+        if round % 2 == 1 {
+            pool.take().unwrap().export().unwrap();
+            pool = Some(Pool::import(&name, &[dir.path()]).unwrap());
+        }
+    }
+    eprintln!("{clones} clones ({retried} after an EAGAIN)");
+    let p = pool.take().unwrap();
+    {
+        let os = p.open_objset("os").unwrap();
+        for (i, &obj) in objs.iter().enumerate() {
+            assert!(os.read_vec(obj, 0, SPAN as usize).unwrap() == model[i]);
+        }
+        // Free everything: every BRT entry must go back to zero.
+        for &obj in &objs {
+            let mut tx = os.tx();
+            tx.hold_free(obj, 0, zfs_dmu::OBJECT_END);
+            let mut tx = tx.assign().unwrap();
+            tx.free_object(obj).unwrap();
+            tx.commit();
+        }
+    }
+    p.sync();
+    p.sync();
+    assert_eq!(p.clone_stats().used, 0, "seed {seed}: BRT entries leaked");
 }

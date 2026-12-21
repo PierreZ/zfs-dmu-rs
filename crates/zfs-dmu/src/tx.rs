@@ -25,6 +25,7 @@ use std::ptr::{self, NonNull};
 
 use zfs_dmu_sys as sys;
 
+use crate::bclone::WriterGuard;
 use crate::error::{check, Error, Result};
 use crate::objset::{tag_ptr, zap_key, Objset};
 use crate::sa::{SaAttr, SaAttrDef, SA_MASTER_KEY};
@@ -63,13 +64,13 @@ const ERESTART: i32 = 85;
 pub const MAX_ACCESS: u64 = sys::DMU_MAX_ACCESS as u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
+pub(crate) enum Target {
     Existing(u64),
     New,
 }
 
 #[derive(Debug, Clone)]
-enum Hold {
+pub(crate) enum Hold {
     Write {
         target: Target,
         offset: u64,
@@ -86,10 +87,15 @@ enum Hold {
         add: bool,
     },
     Sa(Target),
+    Clone {
+        object: u64,
+        offset: u64,
+        len: u64,
+    },
 }
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(crate) enum Kind {
     Any,
     Zap,
     Data,
@@ -138,7 +144,7 @@ fn check_sa_master_key(op: &'static str, zap: u64, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn covers(h_off: u64, h_len: u64, off: u64, len: u64) -> bool {
+pub(crate) fn covers(h_off: u64, h_len: u64, off: u64, len: u64) -> bool {
     let h_end = if h_len == OBJECT_END {
         u64::MAX
     } else {
@@ -157,9 +163,10 @@ fn covers(h_off: u64, h_len: u64, off: u64, len: u64) -> bool {
 /// Dropping it without calling [`TxBuilder::assign`] aborts the transaction
 /// (`dmu_tx_abort`), which is always safe since nothing was modified yet.
 pub struct TxBuilder<'os> {
-    os: &'os Objset<'os>,
-    tx: NonNull<sys::dmu_tx_t>,
-    holds: Vec<Hold>,
+    pub(crate) os: &'os Objset<'os>,
+    pub(crate) tx: NonNull<sys::dmu_tx_t>,
+    pub(crate) holds: Vec<Hold>,
+    pub(crate) writers: WriterGuard<'os>,
     new_objects: u32,
     new_zaps: u32,
     new_sa_objects: u32,
@@ -174,6 +181,7 @@ impl<'os> TxBuilder<'os> {
             os,
             tx: NonNull::new(tx).expect("dmu_tx_create returned NULL"),
             holds: Vec::new(),
+            writers: WriterGuard::new(&os.writers),
             new_objects: 0,
             new_zaps: 0,
             new_sa_objects: 0,
@@ -185,7 +193,7 @@ impl<'os> TxBuilder<'os> {
     /// Validate the object number and check that the object exists and is
     /// (or is not) a ZAP, so that errors are reported precisely and
     /// libzpool's VERIFYs on the object type cannot trigger.
-    fn check_existing(&self, op: &'static str, object: u64, kind: Kind) -> Result<()> {
+    pub(crate) fn check_existing(&self, op: &'static str, object: u64, kind: Kind) -> Result<()> {
         check_object(op, object)?;
         let info = self.os.object_info(object).map_err(|e| {
             Error::from_errno(op, e.errno()).with_detail(format!("object {object}"))
@@ -215,7 +223,7 @@ impl<'os> TxBuilder<'os> {
         }
     }
 
-    fn fail(&mut self, e: Error) {
+    pub(crate) fn fail(&mut self, e: Error) {
         if self.error.is_none() {
             self.error = Some(e);
         }
@@ -253,6 +261,9 @@ impl<'os> TxBuilder<'os> {
             Target::New => sys::DMU_NEW_OBJECT,
         };
         unsafe { sys::dmu_tx_hold_write(self.tx.as_ptr(), obj, offset, len as c_int) };
+        if let Target::Existing(o) = target {
+            self.writers.add(o);
+        }
         self.holds.push(Hold::Write {
             target,
             offset,
@@ -307,6 +318,7 @@ impl<'os> TxBuilder<'os> {
             len
         };
         unsafe { sys::dmu_tx_hold_free(self.tx.as_ptr(), object, offset, declared) };
+        self.writers.add(object);
         self.holds.push(Hold::Free {
             object,
             offset,
@@ -483,6 +495,7 @@ impl<'os> TxBuilder<'os> {
             os: me.os,
             tx: me.tx,
             holds: unsafe { ptr::read(&me.holds) },
+            writers: unsafe { ptr::read(&me.writers) },
             new_objects_left: me.new_objects,
             new_zaps_left: me.new_zaps,
             new_sa_objects_left: me.new_sa_objects,
@@ -505,15 +518,17 @@ impl Drop for TxBuilder<'_> {
 /// Every method checks that the operation was declared on the builder.
 /// Dropping a `Tx` commits it: an assigned transaction cannot be rolled back.
 pub struct Tx<'os> {
-    os: &'os Objset<'os>,
-    tx: NonNull<sys::dmu_tx_t>,
-    holds: Vec<Hold>,
+    pub(crate) os: &'os Objset<'os>,
+    pub(crate) tx: NonNull<sys::dmu_tx_t>,
+    pub(crate) holds: Vec<Hold>,
+    // Released when the fields drop, after Drop::drop has committed.
+    pub(crate) writers: WriterGuard<'os>,
     new_objects_left: u32,
     new_zaps_left: u32,
     new_sa_objects_left: u32,
     created: Vec<u64>,
     created_zaps: Vec<u64>,
-    freed: Vec<u64>,
+    pub(crate) freed: Vec<u64>,
     committed: bool,
 }
 
@@ -540,7 +555,12 @@ impl<'os> Tx<'os> {
         }
     }
 
-    fn require(&self, op: &'static str, ok: bool, what: impl FnOnce() -> String) -> Result<()> {
+    pub(crate) fn require(
+        &self,
+        op: &'static str,
+        ok: bool,
+        what: impl FnOnce() -> String,
+    ) -> Result<()> {
         if ok {
             Ok(())
         } else {
