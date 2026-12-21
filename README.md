@@ -54,6 +54,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`selfheal`](crates/zfs-dmu/examples/selfheal.rs) | Corrupt vdev files behind ZFS's back: mirror reads self-heal, a scrub repairs the rest, `copies=1` versus `copies=2` |
 | [`replicate`](crates/zfs-dmu/examples/replicate.rs) | `zfs send \| zfs receive` between two pools: full and incremental streams, decoded record by record |
 | [`dbufs`](crates/zfs-dmu/examples/dbufs.rs) | Borrowing and modifying dbufs in place (`dmu_buf_hold`, `dmu_buf_will_dirty`), and what "dirty" means |
+| [`zil`](crates/zfs-dmu/examples/zil.rs) | The intent log: `fsync`-style durability in a fraction of a txg sync, then a crash and its replay |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen
@@ -87,7 +88,7 @@ Also available: bonus buffers and large dnodes, frees and holes,
 `object_info`, object and ZAP iteration, zero-copy block access, commit
 callbacks, snapshots, clones and promote, block tree traversal (block
 pointers, DVAs, birth txgs), incremental change detection, `zfs send` /
-`zfs receive` streams, dataset properties (compression, checksum, copies,
+`zfs receive` streams, the intent log (logged writes, commit, replay), dataset properties (compression, checksum, copies,
 dedup), scrubs and vdev error counters, import and export, mirrors, and the
 raw bindings as `zfs_dmu::sys` for everything else.
 

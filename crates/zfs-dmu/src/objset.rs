@@ -35,6 +35,8 @@ pub struct Objset<'pool> {
     // borrower. Writes to object data take this exclusively for the
     // duration of the copy into the dbufs; borrowers take it shared.
     pub(crate) buf_lock: RwLock<()>,
+    // The intent log, open on every writable objset.
+    pub(crate) zil: Option<crate::zil::Zil>,
     _pool: PhantomData<&'pool Pool>,
 }
 
@@ -59,12 +61,21 @@ impl<'pool> Objset<'pool> {
             )
         })
         .map_err(|e| e.with_detail(name.to_string_lossy().into_owned()))?;
+        let os = NonNull::new(os).expect("dmu_objset_own returned NULL");
+        // Like a zvol being opened: open the intent log, and replay what a
+        // crash left in it.
+        let zil = if readonly {
+            None
+        } else {
+            Some(unsafe { crate::zil::Zil::open(os.as_ptr()) })
+        };
         Ok(Objset {
-            os: NonNull::new(os).expect("dmu_objset_own returned NULL"),
+            os,
             name,
             readonly,
             tag,
             buf_lock: RwLock::new(()),
+            zil,
             _pool: PhantomData,
         })
     }
@@ -274,6 +285,25 @@ impl<'pool> Objset<'pool> {
             return Ok(());
         }
         check("traverse_dataset", rc)
+    }
+
+    /// Make every write logged so far with [`Tx::write_logged`](crate::Tx)
+    /// durable, without waiting for its transaction group (`zil_commit`).
+    /// This is what `fsync` does on a ZFS filesystem: it writes the pending
+    /// log records to the intent log and waits for that I/O only.
+    pub fn commit_log(&self) -> Result<()> {
+        let zil = self
+            .zil
+            .as_ref()
+            .ok_or_else(|| Error::from_errno("zil_commit", 30).with_detail("read-only objset"))?;
+        check("zil_commit", unsafe { sys::zil_commit(zil.zilog, 0) })
+    }
+
+    /// Number of intent log records replayed when this objset was opened:
+    /// logged writes that were committed with [`Objset::commit_log`] but
+    /// whose transaction group never reached the disk (a crash).
+    pub fn replayed_records(&self) -> u64 {
+        self.zil.as_ref().map_or(0, |z| z.replayed)
     }
 
     /// Borrow the block of `object` that contains `offset`, without copying
@@ -492,6 +522,9 @@ impl Drop for Objset<'_> {
         // them ran before the objset (and possibly the pool) goes away.
         unsafe {
             sys::txg_wait_callbacks(sys::dmu_objset_pool(self.raw()));
+            if let Some(zil) = self.zil.as_mut() {
+                zil.close();
+            }
             sys::dmu_objset_disown(self.raw(), 1, tag_ptr(&self.tag));
         }
     }

@@ -1308,3 +1308,96 @@ fn zaps_cannot_be_corrupted_through_raw_data_calls() {
     // The root ZAP is intact.
     assert!(!os.zap_contains(ROOT_ZAP, "x").unwrap());
 }
+
+#[test]
+fn logged_writes_commit_without_a_txg_sync() {
+    let (_dir, pool) = fresh_pool("zil");
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    assert_eq!(os.replayed_records(), 0);
+    let obj = new_object_with(&os, &[0u8; 4096], 4096);
+    warm_up_log(&os, obj);
+    let big = noise(300_000, 3); // larger than a WR_COPIED record
+    let mut tx = os.tx();
+    tx.hold_write(obj, 0, 8)
+        .hold_write(obj, 8192, big.len() as u64);
+    let mut tx = tx.assign().unwrap();
+    tx.write_logged(obj, 0, b"logged!!").unwrap();
+    tx.write_logged(obj, 8192, &big).unwrap();
+    // The usual hold checks apply.
+    assert_eq!(tx.write_logged(obj, 4096, b"x").unwrap_err().errno(), 22);
+    let txg = tx.txg();
+    tx.commit();
+    os.commit_log().unwrap();
+    assert!(
+        pool.last_synced_txg() < txg,
+        "commit_log did not sync the txg"
+    );
+    assert_eq!(os.read_vec(obj, 0, 8).unwrap(), b"logged!!");
+    drop(os);
+    let ro = pool.open_objset_readonly("os").unwrap();
+    assert_eq!(ro.commit_log().unwrap_err().errno(), 30);
+}
+
+/// The first `commit_log` of an objset creates its log chain, which waits
+/// for a txg sync (`zil_create`); later ones do not.
+fn warm_up_log(os: &zfs_dmu::Objset, obj: u64) {
+    let mut tx = os.tx();
+    tx.hold_write(obj, 0, 1);
+    let mut tx = tx.assign().unwrap();
+    tx.write_logged(obj, 0, &[0]).unwrap();
+    tx.commit();
+    os.commit_log().unwrap();
+}
+
+/// Runs in a child process (see `logged_writes_survive_a_crash`).
+#[test]
+#[ignore]
+fn zil_crash_child() {
+    let Ok(dir) = std::env::var("ZFS_DMU_ZIL_CHILD") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let vdev = Pool::create_file_vdev(dir.join("vdev0"), VDEV_SIZE).unwrap();
+    let pool = Pool::create("zilcrash", &[vdev]).unwrap();
+    pool.create_objset("os").unwrap();
+    let os = pool.open_objset("os").unwrap();
+    let obj = new_object_with(&os, &[0u8; 5 * 4096], 4096);
+    warm_up_log(&os, obj);
+    let mut tx = os.tx();
+    tx.hold_write(obj, 0, 5 * 4096);
+    let mut tx = tx.assign().unwrap();
+    tx.write_logged(obj, 0, b"durable").unwrap();
+    tx.write_logged(obj, 4096, &noise(8000, 4)).unwrap();
+    tx.write(obj, 16384, b"not logged").unwrap();
+    tx.commit();
+    os.commit_log().unwrap();
+    std::process::abort();
+}
+
+#[test]
+fn logged_writes_survive_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "zil_crash_child", "--nocapture"])
+        .env("ZFS_DMU_ZIL_CHILD", dir.path())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "the child aborts");
+
+    let pool = Pool::import("zilcrash", &[dir.path()]).unwrap();
+    let os = pool.open_objset("os").unwrap();
+    assert!(os.replayed_records() >= 2, "{}", os.replayed_records());
+    let obj = 2; // the first object after the root ZAP
+    assert_eq!(os.read_vec(obj, 0, 7).unwrap(), b"durable");
+    assert_eq!(os.read_vec(obj, 4096, 8000).unwrap(), noise(8000, 4));
+    assert_eq!(os.read_vec(obj, 16384, 10).unwrap(), vec![0; 10]);
+    drop(os);
+    // Replay happens once: the log is empty afterwards.
+    let os = pool.open_objset("os").unwrap();
+    assert_eq!(os.replayed_records(), 0);
+    drop(os);
+    pool.destroy().unwrap();
+}

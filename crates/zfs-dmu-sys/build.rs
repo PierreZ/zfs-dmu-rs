@@ -105,6 +105,11 @@ fn main() {
         .allowlist_function("zfs_file_(open|close|read)")
         .allowlist_type("dmu_send_outparams_t|dmu_recv_cookie_t")
         .opaque_type("dmu_replay_record|receive_record_arg|objlist")
+        // The ZFS Intent Log.
+        .allowlist_function("zil_(open|close|replay|replaying|commit|itx_create|itx_assign|itx_destroy|max_copied_data|sums_init|sums_fini)")
+        .allowlist_type("itx_t|lr_write_t|lr_t|zil_sums_t|itx_wr_state_t")
+        .allowlist_var("TX_WRITE|TX_MAX_TYPE")
+        .opaque_type("lwb|zio")
         // Pool health: vdev stats, scrub.
         .allowlist_function("spa_(scan|scan_stop|scan_get_stats|get_stats)")
         .allowlist_type("vdev_stat_t|pool_scan_stat_t|vdev_state_t|vdev_aux_t|pool_scan_func_t|dsl_scan_state_t")
