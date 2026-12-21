@@ -52,8 +52,44 @@ pub struct VdevStatus {
     /// Bytes written to this vdev since the pool was imported
     /// (`vs_bytes[ZIO_TYPE_WRITE]`).
     pub bytes_written: u64,
+    /// Progress of the last manual TRIM of a leaf vdev ([`Pool::trim`]).
+    pub trim: LeafProgress,
+    /// Progress of the last initialization of a leaf vdev
+    /// ([`Pool::initialize`]).
+    pub initialize: LeafProgress,
     /// Child vdevs (the leaves of a mirror, the top-level vdevs of the root).
     pub children: Vec<VdevStatus>,
+}
+
+/// Progress of a per-leaf background operation: a manual TRIM or an
+/// initialization (`vs_trim_*` / `vs_initialize_*` in `vdev_stat_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LeafProgress {
+    /// `none`, `active`, `canceled`, `suspended` or `complete`.
+    pub state: &'static str,
+    /// Bytes of free space processed so far.
+    pub bytes_done: u64,
+    /// Free space to process (estimated when the operation started).
+    pub bytes_estimate: u64,
+}
+
+impl LeafProgress {
+    /// Is the operation running?
+    pub fn is_active(&self) -> bool {
+        self.state == "active"
+    }
+}
+
+fn leaf_state(s: u64) -> &'static str {
+    // vdev_trim_state_t and vdev_initializing_state_t share their values.
+    match s as sys::vdev_trim_state_t {
+        sys::VDEV_TRIM_NONE => "none",
+        sys::VDEV_TRIM_ACTIVE => "active",
+        sys::VDEV_TRIM_CANCELED => "canceled",
+        sys::VDEV_TRIM_SUSPENDED => "suspended",
+        sys::VDEV_TRIM_COMPLETE => "complete",
+        _ => "unknown",
+    }
 }
 
 impl VdevStatus {
@@ -141,6 +177,8 @@ unsafe fn vdev_status(nv: *mut sys::nvlist_t) -> VdevStatus {
         self_healed_bytes: 0,
         bytes_read: 0,
         bytes_written: 0,
+        trim: LeafProgress::default(),
+        initialize: LeafProgress::default(),
         children: Vec::new(),
     };
     let mut arr: *mut u64 = ptr::null_mut();
@@ -158,6 +196,16 @@ unsafe fn vdev_status(nv: *mut sys::nvlist_t) -> VdevStatus {
         // enum zio_type: ZIO_TYPE_NULL, ZIO_TYPE_READ, ZIO_TYPE_WRITE, ...
         st.bytes_read = vs.vs_bytes[1];
         st.bytes_written = vs.vs_bytes[2];
+        st.trim = LeafProgress {
+            state: leaf_state(vs.vs_trim_state),
+            bytes_done: vs.vs_trim_bytes_done,
+            bytes_estimate: vs.vs_trim_bytes_est,
+        };
+        st.initialize = LeafProgress {
+            state: leaf_state(vs.vs_initialize_state),
+            bytes_done: vs.vs_initialize_bytes_done,
+            bytes_estimate: vs.vs_initialize_bytes_est,
+        };
     }
     let mut kids: *mut *mut sys::nvlist_t = ptr::null_mut();
     let mut nk: sys::uint_t = 0;

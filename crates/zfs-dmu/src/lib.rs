@@ -91,6 +91,7 @@ mod raidz;
 mod runtime;
 mod sa;
 mod send;
+mod trim;
 pub mod tunables;
 mod tx;
 mod types;
@@ -104,13 +105,14 @@ pub use checkpoint::CheckpointStatus;
 pub use crypto::{Encryption, WRAPPING_KEY_LEN};
 pub use datasets::Snapshot;
 pub use error::{Error, Result};
-pub use health::{ScanStatus, VdevStatus, VDEV_LABEL_START_SIZE};
+pub use health::{LeafProgress, ScanStatus, VdevStatus, VDEV_LABEL_START_SIZE};
 pub use objset::{DatasetInfo, Objects, Objset};
 pub use pool::{Layout, Pool, MIN_VDEV_SIZE, ROOT_ZAP};
 pub use props::SETTABLE_PROPERTIES;
 pub use raidz::{RaidzExpansion, RebuildStatus};
 pub use runtime::init;
 pub use sa::{SaAttr, SaAttrDef, SaByteswap, SA_MASTER_KEY, SA_MAX_ATTR_LEN, SA_MAX_TOTAL_LEN};
+pub use trim::LeafCommand;
 pub use tx::{
     max_bonus_len, Tx, TxBuilder, DEFAULT_BLOCK_SIZE, MAX_ACCESS, MAX_ASSIGN_WAITS, MAX_BONUS_LEN,
     MAX_DNODE_SIZE, MAX_INDIRECT_SHIFT, MAX_OBJECT, MIN_INDIRECT_SHIFT, OBJECT_END,

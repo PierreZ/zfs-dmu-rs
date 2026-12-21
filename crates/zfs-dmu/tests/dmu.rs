@@ -3227,3 +3227,89 @@ fn draid_distributed_spare_rebuild() {
     );
     pool.destroy().unwrap();
 }
+
+#[test]
+fn trim_and_initialize() {
+    use std::os::unix::fs::MetadataExt;
+    use zfs_dmu::{Layout, LeafCommand};
+    let dir = tempfile::tempdir().unwrap();
+    let mk = |n: &str| Pool::create_file_vdev(dir.path().join(n), VDEV_SIZE).unwrap();
+    let pool = Pool::create_with_layout("trim-test", &[mk("a"), mk("b")], Layout::Mirror).unwrap();
+    let du = || std::fs::metadata(dir.path().join("a")).unwrap().blocks() * 512;
+    pool.create_objset("os").unwrap();
+    pool.set_property("os", "compression", "off").unwrap();
+    let os = pool.open_objset("os").unwrap();
+
+    // Nothing runs yet: canceling or suspending finds nothing.
+    assert_eq!(pool.trim(LeafCommand::Cancel, 0).unwrap_err().errno(), 3);
+    assert_eq!(
+        pool.initialize(LeafCommand::Suspend).unwrap_err().errno(),
+        3
+    );
+
+    let data: Vec<u8> = (0..32u32 << 20)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+        .collect();
+    let mut b = os.tx();
+    b.hold_new_object()
+        .hold_new_object_write(0, data.len() as u64);
+    let mut tx = b.assign().unwrap();
+    let obj = tx
+        .create_object_with(ObjectType::UINT8_DATA, 131072, 0)
+        .unwrap();
+    tx.write(obj, 0, &data).unwrap();
+    tx.commit_sync();
+    let mut b = os.tx();
+    b.hold_new_object().hold_new_object_write(0, 1 << 20);
+    let mut tx = b.assign().unwrap();
+    let keep = tx
+        .create_object_with(ObjectType::UINT8_DATA, 131072, 0)
+        .unwrap();
+    tx.write(keep, 0, &data[5 << 20..6 << 20]).unwrap();
+    tx.commit_sync();
+    let written = du();
+    assert!(written >= 32 << 20, "{written}");
+    os.destroy_object(obj).unwrap();
+    for _ in 0..4 {
+        pool.sync();
+    }
+    assert!(du() >= 32 << 20, "freeing does not punch holes");
+
+    pool.trim(LeafCommand::Start, 0).unwrap();
+    let leaves = pool.wait_trim().unwrap();
+    assert_eq!(leaves.len(), 2);
+    for (_, p) in &leaves {
+        assert_eq!(p.state, "complete");
+        assert!(p.bytes_done >= 32 << 20, "{p:?}");
+    }
+    let trimmed = du();
+    assert!(trimmed + (24 << 20) < written, "{trimmed} vs {written}");
+
+    pool.initialize(LeafCommand::Start).unwrap();
+    for (_, p) in pool.wait_initialize().unwrap() {
+        assert_eq!(p.state, "complete");
+        assert!(
+            p.bytes_done > 0 && p.bytes_done <= p.bytes_estimate,
+            "{p:?}"
+        );
+    }
+    assert!(
+        du() > trimmed + (32 << 20),
+        "initialization fills free space"
+    );
+    // Live data survives both passes, on both sides of the mirror.
+    pool.scrub().unwrap();
+    let scan = pool.wait_scan();
+    assert_eq!((scan.errors, scan.repaired), (0, 0));
+    let mut back = vec![0u8; 1 << 20];
+    os.read(keep, 0, &mut back).unwrap();
+    assert_eq!(back, &data[5 << 20..6 << 20]);
+
+    // An offline leaf cannot be trimmed; the other one still is.
+    pool.offline(dir.path().join("b"), true).unwrap();
+    let e = pool.trim(LeafCommand::Start, 0).unwrap_err();
+    assert_eq!(e.errno(), 30, "{e}");
+    pool.wait_trim().unwrap();
+    drop(os);
+    pool.destroy().unwrap();
+}
