@@ -61,6 +61,10 @@ tracked files.
 - In an encrypted objset, only object types with `DMU_OT_IS_ENCRYPTED` are
   allowed (`Tx::check_encrypted_type`): libzpool silently stores the others
   in plaintext.
+- `random_api_misuse_never_aborts` fuzzes the safe API with invalid holds
+  and arguments. A libzpool abort or hang it finds is a bug in the Rust
+  checks: reproduce with `ZFS_DMU_TEST_SEED=<seed> FUZZ_LOG=1`, then fix it
+  on the Rust side.
 - Tests share one libzpool per process and run in parallel: every test needs
   a unique pool name (`fresh_pool` in `tests/dmu.rs`).
 
