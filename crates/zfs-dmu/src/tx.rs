@@ -734,19 +734,25 @@ impl<'os> Tx<'os> {
     /// survives a crash even if this transaction group never syncs: it is
     /// replayed when the objset is next opened.
     ///
+    /// The data of whole blocks of at least 32 KiB is not written twice: the
+    /// block goes to its final place when the log is committed, and the
+    /// record only points to it (`WR_INDIRECT`). As in the ZPL, a pool with a
+    /// log vdev writes the data there instead.
+    ///
     /// Only writes are logged. An object created in a transaction group
     /// that never synced is gone after a crash, and so are its logged
     /// writes: create objects with `commit_sync` (or let their txg sync)
     /// before relying on the log for them. The ZPL logs creations too
     /// (`TX_CREATE`).
     pub fn write_logged(&mut self, object: u64, offset: u64, data: &[u8]) -> Result<()> {
+        let block_size = self.os.object_info(object)?.data_block_size.into();
         self.write_impl(object, offset, data)?;
         let zil = self
             .os
             .zil
             .as_ref()
             .expect("a writable objset has an intent log");
-        unsafe { zil.log_write(self.os.raw(), self.tx.as_ptr(), object, offset, data) };
+        unsafe { zil.log_write(self.tx.as_ptr(), object, block_size, offset, data) };
         Ok(())
     }
 
@@ -769,7 +775,7 @@ impl<'os> Tx<'os> {
                 format!("object {object} is a ZAP: change it with the zap_* calls"),
             ));
         }
-        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.os.lock_data(object, offset, len);
         unsafe {
             sys::dmu_write(
                 self.os.raw(),
@@ -882,7 +888,7 @@ impl<'os> Tx<'os> {
             ));
         }
         // Block 0 is reallocated: no borrowed dbuf bytes may be live.
-        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.os.lock_data(object, 0, OBJECT_END);
         check(OP, unsafe {
             sys::dmu_object_set_blocksize(
                 self.os.raw(),
@@ -1002,7 +1008,7 @@ impl<'os> Tx<'os> {
         self.require(OP, ok, || {
             format!("write of the whole block [{start}, +{bs}) of object {object}")
         })?;
-        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.os.lock_data(object, start, bs);
         let tag = 0u8;
         let mut db = ptr::null_mut();
         check("dmu_buf_hold", unsafe {
@@ -1075,7 +1081,7 @@ impl<'os> Tx<'os> {
         } else {
             len.min(info.max_offset - offset)
         };
-        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.os.lock_data(object, offset, len);
         check("dmu_free_range", unsafe {
             sys::dmu_free_range(self.os.raw(), object, offset, len, self.tx.as_ptr())
         })
@@ -1088,7 +1094,7 @@ impl<'os> Tx<'os> {
             self.free_declared(object, 0, OBJECT_END),
             || format!("free of the whole object {object}"),
         )?;
-        let _guard = self.os.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.os.lock_data(object, 0, OBJECT_END);
         check("dmu_object_free", unsafe {
             sys::dmu_object_free(self.os.raw(), object, self.tx.as_ptr())
         })?;

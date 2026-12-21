@@ -131,7 +131,7 @@ fn main() {
         .allowlist_type("dmu_send_outparams_t|dmu_recv_cookie_t")
         .opaque_type("dmu_replay_record|receive_record_arg|objlist")
         // The ZFS Intent Log.
-        .allowlist_function("zil_(open|close|replay|replaying|commit|itx_create|itx_assign|itx_destroy|max_copied_data|sums_init|sums_fini)")
+        .allowlist_function("zil_(open|close|replay|replaying|commit|itx_create|itx_assign|itx_destroy|max_copied_data|write_state|sums_init|sums_fini)")
         .allowlist_type("itx_t|lr_write_t|lr_t|zil_sums_t|itx_wr_state_t")
         .allowlist_var("TX_WRITE|TX_MAX_TYPE")
         .opaque_type("lwb|zio")

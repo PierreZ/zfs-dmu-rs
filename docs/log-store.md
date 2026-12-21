@@ -35,10 +35,12 @@ The DMU already checksums every block, so the CRCs are not there to detect a
 bad disk. They are there **to find where the chunk ends after a crash**.
 
 **The main cost is a double write.** A synced append is written to the intent
-log at once, then to its final place with the transaction group. ZFS can
-avoid that for large writes (`WR_INDIRECT` log records, which point to the
-data block), but `zfs-dmu` does not support it yet. A log vdev (SLOG) moves
-the first write elsewhere.
+log at once, then to its final place with the transaction group. Large appends
+avoid most of it: the whole blocks they cover go straight to their final
+place, and the log only gets a pointer to them (`WR_INDIRECT`). Only the
+partial blocks at both ends are written twice. Batching appends up to a few
+blocks before a `sync` is what makes the difference (section 7). With a log
+vdev (SLOG), ZFS prefers to write everything there first, for the latency.
 
 ## 3. Layout
 
@@ -97,7 +99,9 @@ erases whatever comes next, and saves the new length. The work is proportional
 to what was written since the last transaction group, not to the size of the
 chunk. Sealed chunks need no scan.
 
-What comes next is usually nothing. `open` still expects a **valid record
+What comes next is usually nothing, or the first blocks of a large append: it
+is logged as one record per whole block, and the crash can fall between two of
+them. `open` also expects a **valid record
 after a gap**, because nothing in `zil_commit` promises that two unsynced
 appends of different transaction groups are logged in order. No promise is
 broken then, since a `sync` that covers the second append covers the first one
@@ -153,9 +157,9 @@ rule is that **damage costs the records it touches, and nothing else**:
 For two stores to hold interchangeable bytes, a chunk needs the same id in
 both: `create_chunks_from` lets the caller choose it.
 
-What is left: a rotted *intent log* block looks like the end of the log, so
-the records after it are lost if the machine also crashes before the next
-transaction group. Snapshots keep pointing to the damaged blocks after a
+What is left: a rotted *intent log* block, or a large append's block that only
+the log points to, ends the replay. The records after it are lost if the
+machine also crashes before the next transaction group. Snapshots keep pointing to the damaged blocks after a
 repair.
 
 ## 7. Numbers
@@ -175,6 +179,19 @@ ratios, not the values: two runs differ by about a third.
 | 4 | 4 045 |
 | 16 | 8 008 |
 
+Bytes that reach the disk for each byte appended, on one vdev, with
+incompressible data, 128 KiB blocks and a `sync` after each append:
+
+| Append | Everything copied to the log | Whole blocks written in place |
+|---|---|---|
+| 4 KiB | 2.05 | 2.05 |
+| 64 KiB | 2.07 | 2.07 |
+| 256 KiB | 2.02 | 1.52 |
+| 1000 KiB | 2.01 | 1.14 |
+
+A smaller `block_size` (32 KiB at least) moves the gain to smaller appends, and
+costs more metadata.
+
 ## 8. Limits, and where to go next
 
 - `zfs-dmu` copies the data of an append under a lock of the whole objset
@@ -182,7 +199,6 @@ ratios, not the values: two runs differ by about a third.
   of that copy.
 - `open` reads the metadata of every chunk, one object at a time.
 - `sync=disabled` on the dataset turns `sync` into a no-op.
-- Next, roughly by value: `WR_INDIRECT` log records to write large appends
-  once; a stream layer (a named, durable sequence of chunks, which the
+- Next, roughly by value: a stream layer (a named, durable sequence of chunks, which the
   example keeps in memory only); a power-loss test that drops unflushed
   writes under the vdev.

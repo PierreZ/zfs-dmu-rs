@@ -4,12 +4,13 @@ use std::ffi::{CStr, CString};
 use std::marker::PhantomData;
 use std::os::raw::c_void;
 use std::ptr::{self, NonNull};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use zfs_dmu_sys as sys;
 
 use crate::blocks::{visit_trampoline, BlockPointer, TraverseState, Visit, STOP};
 use crate::error::{check, Error, Result};
+use crate::ranges::RangeLocks;
 use crate::tx::TxBuilder;
 use crate::types::ObjectInfo;
 use crate::zap::{ZapEntries, ZapValueInfo};
@@ -36,6 +37,9 @@ pub struct Objset<'pool> {
     // borrower. Writes to object data take this exclusively for the
     // duration of the copy into the dbufs; borrowers take it shared.
     pub(crate) buf_lock: RwLock<()>,
+    // Blocks that the intent log is writing out, which must not change
+    // either: see `lock_data`, which takes both.
+    pub(crate) ranges: Arc<RangeLocks>,
     // Objects that live transactions may write or free (block cloning).
     pub(crate) writers: crate::bclone::Writers,
     // The intent log, open on every writable objset.
@@ -86,10 +90,11 @@ impl<'pool> Objset<'pool> {
         };
         // Like a zvol being opened: open the intent log, and replay what a
         // crash left in it.
+        let ranges = Arc::new(RangeLocks::default());
         let zil = if readonly {
             None
         } else {
-            Some(unsafe { crate::zil::Zil::open(os.as_ptr()) })
+            Some(unsafe { crate::zil::Zil::open(os.as_ptr(), ranges.clone()) })
         };
         Ok(Objset {
             os,
@@ -98,6 +103,7 @@ impl<'pool> Objset<'pool> {
             encrypted,
             tag,
             buf_lock: RwLock::new(()),
+            ranges,
             writers: Default::default(),
             zil,
             sa: std::sync::Mutex::new(None),
@@ -501,7 +507,7 @@ impl<'pool> Objset<'pool> {
     pub fn free_long_range(&self, object: u64, offset: u64, len: u64) -> Result<()> {
         const OP: &str = "dmu_free_long_range";
         self.check_long_free(OP, object, false)?;
-        let _guard = self.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_data(object, offset, len);
         let mut writers = crate::bclone::WriterGuard::new(&self.writers);
         writers.add(object);
         check(OP, unsafe {
@@ -517,7 +523,7 @@ impl<'pool> Objset<'pool> {
     pub fn destroy_object(&self, object: u64) -> Result<()> {
         const OP: &str = "dmu_free_long_object";
         self.check_long_free(OP, object, true)?;
-        let _guard = self.buf_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.lock_data(object, 0, u64::MAX);
         let mut writers = crate::bclone::WriterGuard::new(&self.writers);
         writers.add(object);
         check(OP, unsafe { sys::dmu_free_long_object(self.raw(), object) })

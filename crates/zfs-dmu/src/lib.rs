@@ -88,6 +88,7 @@ mod objset;
 mod pool;
 mod props;
 mod raidz;
+mod ranges;
 mod removal;
 mod runtime;
 mod sa;

@@ -29,7 +29,7 @@ tracked files.
   Symbols from such headers are declared by hand in `src/lib.rs`
   (`spa_config_path`).
 - `crates/zfs-dmu`: the safe API (`pool.rs`, `objset.rs`, `tx.rs`, `zap.rs`,
-  `blocks.rs`, `bclone.rs`, `crypto.rs`, `sa.rs`, `datasets.rs`, `props.rs`, `health.rs`, `vdevs.rs`, `raidz.rs`, `trim.rs`, `removal.rs`, `checkpoint.rs`, `tunables.rs`, `send.rs`, `zil.rs`, `types.rs`),
+  `blocks.rs`, `bclone.rs`, `crypto.rs`, `sa.rs`, `datasets.rs`, `props.rs`, `health.rs`, `vdevs.rs`, `raidz.rs`, `trim.rs`, `removal.rs`, `checkpoint.rs`, `tunables.rs`, `send.rs`, `zil.rs`, `ranges.rs`, `types.rs`),
   with tests in `tests/dmu.rs` and examples in `examples/`.
 - `crates/zfs-log-store`: an append-only chunk store on the public API of
   `zfs-dmu` only (`forbid(unsafe_code)`). Design in `docs/log-store.md`. Two rules recovery depends on: chunks are synced
@@ -57,8 +57,10 @@ tracked files.
   before disowning, because commit callbacks own boxed Rust closures.
 - Every writable `Objset` opens its intent log and replays it in `own()`
   (`zil.rs`); `Drop` closes it after `txg_wait_callbacks`, before disowning.
-- Borrowed dbuf bytes (`with_block`) are protected by `Objset::buf_lock`: any
-  new call that modifies object data in place must take it exclusively.
+- Borrowed dbuf bytes (`with_block`) are protected by `Objset::buf_lock`, and
+  blocks that the intent log is writing out (`dmu_sync`, for `WR_INDIRECT`) by
+  `ranges.rs`: any new call that modifies or frees object data in place must
+  hold `Objset::lock_data`, which takes both.
 - `Pool::import` uses our own `pool_config_ops` (see `pool.rs`): libzpool's
   `pool_active` fails without `/dev/zfs`.
 - In an encrypted objset, only object types with `DMU_OT_IS_ENCRYPTED` are
