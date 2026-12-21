@@ -64,6 +64,7 @@ mod send;
 mod tx;
 mod types;
 pub mod zap;
+mod zil;
 
 pub use blocks::{BlockPointer, Bookmark, Checksum, Compression, Dva, Visit};
 pub use error::{Error, Result};

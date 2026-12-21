@@ -528,6 +528,32 @@ impl<'os> Tx<'os> {
 
     /// Write `data` at `offset` of `object`.
     pub fn write(&mut self, object: u64, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_impl(object, offset, data)
+    }
+
+    /// Like [`Tx::write`], and also append the write to the objset's intent
+    /// log (a `TX_WRITE` record, as zvols log their writes). Once
+    /// [`Objset::commit_log`](crate::Objset::commit_log) returns, the write
+    /// survives a crash even if this transaction group never syncs: it is
+    /// replayed when the objset is next opened.
+    ///
+    /// Only writes are logged. An object created in a transaction group
+    /// that never synced is gone after a crash, and so are its logged
+    /// writes: create objects with `commit_sync` (or let their txg sync)
+    /// before relying on the log for them. The ZPL logs creations too
+    /// (`TX_CREATE`).
+    pub fn write_logged(&mut self, object: u64, offset: u64, data: &[u8]) -> Result<()> {
+        self.write_impl(object, offset, data)?;
+        let zil = self
+            .os
+            .zil
+            .as_ref()
+            .expect("a writable objset has an intent log");
+        unsafe { zil.log_write(self.os.raw(), self.tx.as_ptr(), object, offset, data) };
+        Ok(())
+    }
+
+    fn write_impl(&mut self, object: u64, offset: u64, data: &[u8]) -> Result<()> {
         let len = data.len() as u64;
         let ok = self.holds.iter().any(|h| match *h {
             Hold::Write {

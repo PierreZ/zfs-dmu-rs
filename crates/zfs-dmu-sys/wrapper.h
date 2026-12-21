@@ -28,6 +28,7 @@
 #include <sys/metaslab.h>
 #include <sys/ddt.h>
 #include <sys/zfs_file.h>
+#include <sys/zil.h>
 #include <sys/dmu_send.h>
 /*
  * dmu_replay_record_t (a send stream record) is defined in sys/zfs_ioctl.h,

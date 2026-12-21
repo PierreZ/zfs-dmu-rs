@@ -29,7 +29,8 @@ tracked files.
   Symbols from such headers are declared by hand in `src/lib.rs`
   (`spa_config_path`).
 - `crates/zfs-dmu`: the safe API (`pool.rs`, `objset.rs`, `tx.rs`, `zap.rs`,
-  `blocks.rs`, `types.rs`), with tests in `tests/dmu.rs` and examples in `examples/`.
+  `blocks.rs`, `props.rs`, `health.rs`, `send.rs`, `zil.rs`, `types.rs`),
+  with tests in `tests/dmu.rs` and examples in `examples/`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.
 
@@ -51,6 +52,10 @@ tracked files.
   `zpool create`. Tests rely on lz4 and embedded_data.
 - Lifetimes: `Tx` < `Objset` < `Pool`. `Objset::drop` runs `txg_wait_callbacks`
   before disowning, because commit callbacks own boxed Rust closures.
+- Every writable `Objset` opens its intent log and replays it in `own()`
+  (`zil.rs`); `Drop` closes it after `txg_wait_callbacks`, before disowning.
+- Borrowed dbuf bytes (`with_block`) are protected by `Objset::buf_lock`: any
+  new call that modifies object data in place must take it exclusively.
 - `Pool::import` uses our own `pool_config_ops` (see `pool.rs`): libzpool's
   `pool_active` fails without `/dev/zfs`.
 - Tests share one libzpool per process and run in parallel: every test needs

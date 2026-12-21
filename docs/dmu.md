@@ -447,6 +447,56 @@ through even when the pool is almost full. That is how you can still delete
 files on a full pool. Lustre runs frees in their own transactions for this
 reason.
 
+### The intent log (ZIL)
+
+*Example: [`zil`](../crates/zfs-dmu/examples/zil.rs).*
+
+Waiting for a txg to make one write durable is expensive: the whole txg is
+written out (every dirty block, the indirect blocks above them, the MOS, the
+uberblock), and txgs are spaced seconds apart. For `fsync` and synchronous
+writes, the ZPL and zvols use the **ZFS Intent Log** (`zil.c`) instead.
+Every objset has one, rooted in its `objset_phys_t` (`os_zil_header`).
+
+- In the same transaction as the change, the consumer creates a *log record*
+  (`zil_itx_create`, an `itx_t` holding e.g. an `lr_write_t`) and hands it to
+  the log (`zil_itx_assign`). This only queues it in memory.
+- `zil_commit` writes the queued records into *log write blocks* (lwbs), a
+  chain of blocks each pointing to the next, and waits for that I/O only.
+  Small writes carry their data in the record (`WR_COPIED`). Larger ones are
+  copied from the DMU when the log block is written (`WR_NEED_COPY`, through
+  the consumer's `get_data` callback). Huge ones are written in place with
+  `dmu_sync` and only their block pointer is logged (`WR_INDIRECT`).
+- When the txg syncs, its records are obsolete and their log blocks are
+  freed.
+- After a crash, `spa_load` *claims* the log blocks of every objset, and the
+  consumer *replays* the records when it next opens the objset
+  (`zil_replay`, with one replay function per record type). Each replayed
+  change is redone in a new transaction, and `zil_replaying` records the
+  progress so that a crash during replay is safe too.
+
+In this crate every writable `Objset` opens its log (`zil_open`) and
+replays it (`zil_replay`), as a zvol does. `Tx::write_logged` is `Tx::write`
+plus a `TX_WRITE` record, `Objset::commit_log` is `zil_commit`, and
+`Objset::replayed_records` says what the last open replayed. In the example
+a durable append costs about 0.3 ms instead of about 6 ms with
+`commit_sync`, on a pool backed by a file. A child process then logs five
+journal entries, writes a sixth without logging, and aborts. After the
+import, the five entries come back from the log and the sixth is gone.
+
+Things to know:
+
+- **The first `zil_commit` of an objset waits for a txg**: creating the log
+  chain (`zil_create`) updates the objset's ZIL header, which must reach the
+  disk first.
+- **Only what is logged is replayed.** This crate logs writes, not object
+  creations. The ZPL logs every namespace operation (`TX_CREATE`,
+  `TX_REMOVE`, `TX_RENAME`, ...) because a file whose creation is lost cannot
+  get its writes back. Here, create objects with `commit_sync` before you
+  rely on the log for them. A replayed write to an object that no longer
+  exists is skipped.
+- **`WR_NEED_COPY` records carry the data as of the commit**, not as of the
+  write. A later unlogged write to the same range ends up in the log.
+
 ## 7. Copy-on-write, snapshots and space
 
 *Example: [`snapshots`](../crates/zfs-dmu/examples/snapshots.rs).*
@@ -772,6 +822,9 @@ Limits:
 | `zap_lookup` / `zap_length` / `zap_count` / `zap_cursor_*` | `Objset::zap_lookup_*`, `zap_value_info`, `zap_count`, `zap_entries` | |
 | `dmu_tx_callback_register` | `Tx::on_commit` | Runs on a sync thread |
 | `dmu_tx_commit` | `Tx::commit`, `Tx::commit_sync`, `Drop for Tx` | An assigned tx always commits |
+| `zil_open` + `zil_replay` / `zil_close` | `Pool::open_objset` / `Drop for Objset` | Replays `TX_WRITE` records; `Objset::replayed_records` |
+| `zil_itx_create` + `zil_itx_assign` | `Tx::write_logged` | `WR_COPIED` or `WR_NEED_COPY` |
+| `zil_commit` | `Objset::commit_log` | Durable without waiting for the txg |
 | `dmu_read` | `Objset::read`, `read_vec` | Holes read as zeroes |
 | `dmu_buf_hold` / `dmu_buf_rele` | `Objset::with_block(obj, off, f)` | Borrow a block, zero copy |
 | `dmu_buf_hold` + `dmu_buf_will_dirty` | `Tx::modify_block(obj, off, f)` | Modify in place; hold must cover the block |
@@ -799,7 +852,8 @@ bindings).
   Validate everything (the existence of a key, sizes) *before* assigning, or
   make the operation idempotent.
 - **Commit ≠ durable.** Use `commit_sync`, `wait_synced` or `on_commit` when it
-  matters. A crash loses the open and quiescing txgs.
+  matters, or log the write and `commit_log` it. A crash loses the open and
+  quiescing txgs, except what the intent log replays.
 - **Block size matters.** Random small writes into 128 KiB blocks turn into
   read-modify-write of whole blocks. Pick the block size per object.
 - **Big frees take several transactions.** Free in ranges below
