@@ -46,12 +46,13 @@ vdev (SLOG), ZFS prefers to write everything there first, for the latency.
 
 ```text
 root ZAP (object 1)
- ├─ log-store-format, chunk-capacity, block-size, next-chunk
+ ├─ log-store-format, chunk-capacity, block-size, next-chunk,
+ │  first-chunk, epoch
  ├─ chunks ─▶ ZAP: chunk id ─▶ object
  └─ trash  ─▶ ZAP: chunk id ─▶ object being freed
 
 chunk object
- ├─ bonus buffer: id, length, records, sealed         (32 bytes)
+ ├─ bonus buffer: id, length, records, sealed, epoch  (40 bytes)
  └─ data: | magic | length | crc32 | payload | magic | length | ...
 ```
 
@@ -188,16 +189,32 @@ on with a new one**. So the stores only ever have to agree on the length of the
 last chunk. Everything before it is immutable, and repairing a copy is only
 copying bytes.
 
+**A single writer at a time.** Each writer takes an *epoch*, greater than any
+it finds, and records it in the stores before anything else
+(`ChunkStore::fence`). A store refuses the changes of older epochs
+(`ChunkStore::at_epoch`). A new writer needs the epoch in `min_copies` stores,
+and an old one needs `min_copies` stores to commit, so they share a store that
+says no. The old one gets `Error::Fenced`, and stops.
+
+A store that was away during the takeover still listens to the old writer. So
+what a store holds is not enough, **who wrote it matters**: a chunk keeps the
+epoch of the writer that created it, then of the one that sealed it.
+
 Agreeing on the last chunk ("settling" it) happens after a failure, and when a
 new writer opens the log:
 
 1. `append_raw` only appends at the exact end of a copy, so the copies are
    prefixes of each other.
-2. A committed record is in `min_copies` stores, and any other `min_copies`
-   stores include one of those. So the longest copy among them has every
-   committed record.
+2. Look at the copies in `min_copies` stores at least, and only trust those of
+   the highest epoch. If one of them is sealed, its length is the right one: it
+   may be final already. If not, the longest has every committed record, since
+   any two sets of `min_copies` stores share one.
 3. The others are completed from it, and `min_copies` at least are sealed at
-   that length. It is final from then on.
+   that length, with the epoch of this writer. It is final from then on. If
+   too few of them are, the writer takes a new epoch before it tries again.
+
+This is one round of Paxos per chunk: the epoch is the ballot, the length is the
+value, a seal is a vote.
 
 The last append of a writer that crashed may be committed by this, or not. The
 writer got no answer, and it will be one or the other for good.
@@ -211,20 +228,21 @@ What it does not do:
 
 - **It tolerates `stores - min_copies` failures at a time**, and a store that
   lost data or was away counts as one until it is healed.
-- **A single writer.** Nothing stops a second one. That takes a lease or an
-  epoch that the stores check.
+- **It does not elect a writer.** Whoever opens the log last wins. Two that keep
+  opening it take turns, and a lease has to come from elsewhere. Opening the
+  log only to read it also takes it over.
+- The old writer can still read what it knows, and may not know that it was
+  replaced before its next change.
 - **Everything runs in one process.** The tests show that the protocol is
   right, not that the failures are independent. For real replicas, the calls
   to `ChunkStore` would go over a network.
-- If two recoveries are both interrupted in the middle of sealing, each
-  without a store that the other had, the lengths can differ with no majority.
-  The log then refuses to open (`Error::Conflict`) until more stores are back.
 - A copy that is too long is deleted, then copied again, because a chunk cannot
   be truncated. If a recovery crashes between the two, that store has lost its
   copy, and counts as a failure until the next recovery or `heal`.
 
 `random_failures` checks it with stores that come and go, writers that crash
-in the middle of an append, lost copies and trims: committed records are never
+in the middle of an append, old writers that come back, lost copies and trims:
+committed records are never
 lost, duplicated or reordered, and what a reader has seen never changes.
 
 ## 8. Numbers
@@ -268,7 +286,7 @@ it, 4 KiB appends: p50 0.67 ms and p99 1.8 ms. With one store away: 0.57 ms and
   of that copy.
 - `open` reads the metadata of every chunk, one object at a time.
 - `sync=disabled` on the dataset turns `sync` into a no-op.
-- Next, roughly by value: an epoch to keep a second writer out; appends to a
-  `ReplicatedLog` that share the log writes, as those of one store do; several
-  named logs in the same stores; a power-loss test that drops unflushed
-  writes under the vdev.
+- Next, roughly by value: appends to a `ReplicatedLog` that share the log
+  writes, as those of one store do; reading a replicated log without taking it
+  over; several named logs in the same stores; a power-loss test that drops
+  unflushed writes under the vdev.

@@ -36,7 +36,8 @@ tracked files.
   `docs/log-store.md`. Two rules recovery depends on: chunks are synced
   before their first append, and every append goes through `write_logged`.
   `ReplicatedLog` (`replica.rs`) relies on copies being prefixes of each
-  other: only add to them with `append_raw`, at their exact end. Reproduce a
+  other: only add to them with `append_raw`, at their exact end. Every change of
+  a store goes through `ReplicatedLog::change`, which checks the epoch. Reproduce a
   failure of `random_failures` with `ZFS_LOG_STORE_SEED=<seed>`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.

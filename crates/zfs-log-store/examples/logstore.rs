@@ -11,7 +11,7 @@
 //!    transaction group reached the disk. Opening the store finds the
 //!    records again;
 //! 6. three copies: a log on three pools goes on when one of them is away,
-//!    and heals it when it is back.
+//!    and heals it when it is back. A new writer takes over from the first.
 //!
 //! ```text
 //! zfs-dmu-logstore
@@ -269,9 +269,9 @@ fn replication(dir: &Path) -> Result<()> {
         Ok(())
     };
     run(&mut log, "4 KiB, 3 stores:")?;
-    log.set_up(1, false);
+    log.set_up(1, false)?;
     run(&mut log, "4 KiB, store 1 away:")?;
-    log.set_up(1, true);
+    log.set_up(1, true)?;
     let start = Instant::now();
     let report = log.heal()?;
     println!(
@@ -289,7 +289,13 @@ fn replication(dir: &Path) -> Result<()> {
     }
     println!("  the {blocks} blocks have the same checksums in the 3 pools");
     assert_eq!(log.entries().filter(|e| e.is_ok()).count(), 3000);
-    drop(log);
+    let start = Instant::now();
+    let mut new = ReplicatedLog::open(stores.iter().collect(), 2)?;
+    println!("  a second writer took over in {:.1?}", start.elapsed());
+    new.append(b"from the new writer")?;
+    let refused = log.append(b"from the old writer").unwrap_err();
+    println!("  the first one is refused: {refused}");
+    drop((log, new));
     drop(stores);
     for pool in pools {
         pool.destroy()?;

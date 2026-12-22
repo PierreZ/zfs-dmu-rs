@@ -34,9 +34,9 @@ pub enum Error {
         /// Replicas it takes.
         need: usize,
     },
-    /// Replicas sealed this chunk at different lengths, and there is no
-    /// majority: more replicas are needed to tell which one is right.
-    Conflict(ChunkId),
+    /// Another writer took over, with this epoch. See
+    /// [`ChunkStore::fence`](crate::ChunkStore::fence).
+    Fenced(u64),
     /// An argument is out of range.
     Invalid(&'static str),
     /// The objset is not a chunk store, or its metadata makes no sense.
@@ -58,7 +58,7 @@ impl fmt::Display for Error {
             Error::NotEnoughCopies { have, need } => {
                 write!(f, "{have} replicas out of the {need} needed")
             }
-            Error::Conflict(c) => write!(f, "replicas disagree on where chunk {c} ends"),
+            Error::Fenced(epoch) => write!(f, "fenced by the writer of epoch {epoch}"),
             Error::Invalid(what) => write!(f, "invalid argument: {what}"),
             Error::Format(what) => write!(f, "not a valid chunk store: {what}"),
         }

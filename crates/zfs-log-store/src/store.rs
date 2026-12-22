@@ -23,10 +23,12 @@ const KEY_TRASH: &str = "trash";
 const KEY_NEXT_ID: &str = "next-chunk";
 /// Absent until the first trim.
 const KEY_FIRST: &str = "first-chunk";
+/// Absent until the first fence.
+const KEY_EPOCH: &str = "epoch";
 const KEY_CAPACITY: &str = "chunk-capacity";
 const KEY_BLOCK_SIZE: &str = "block-size";
 
-const FORMAT: u64 = 1;
+const FORMAT: u64 = 2;
 
 /// Most bytes [`ChunkStore::repair`] writes in one transaction.
 const REPAIR_BATCH: u64 = 8 << 20;
@@ -75,6 +77,9 @@ pub struct ChunkInfo {
     /// [repaired](ChunkStore::repair). Damage elsewhere in a chunk does not
     /// freeze it, and only shows when it is read.
     pub frozen: bool,
+    /// The [epoch](ChunkStore::fence) of the store when the chunk was sealed,
+    /// or created if it is not sealed.
+    pub epoch: u64,
     /// The DMU object that holds the chunk, for `zdb` and friends.
     pub object: u64,
 }
@@ -111,17 +116,17 @@ struct Meta {
     len: u64,
     records: u64,
     sealed: bool,
+    epoch: u64,
 }
 
-const META_LEN: usize = 32;
+const META_LEN: usize = 40;
 
 impl Meta {
     fn encode(&self) -> [u8; META_LEN] {
         let mut b = [0; META_LEN];
-        for (dst, v) in
-            b.chunks_exact_mut(8)
-                .zip([self.id.0, self.len, self.records, self.sealed as u64])
-        {
+        let sealed = self.sealed as u64;
+        let words = [self.id.0, self.len, self.records, sealed, self.epoch];
+        for (dst, v) in b.chunks_exact_mut(8).zip(words) {
             dst.copy_from_slice(&v.to_le_bytes());
         }
         b
@@ -137,6 +142,7 @@ impl Meta {
             len: word(1),
             records: word(2),
             sealed: word(3) != 0,
+            epoch: word(4),
         })
     }
 }
@@ -150,6 +156,7 @@ struct Chunk {
     len: AtomicU64,
     records: AtomicU64,
     sealed: AtomicBool,
+    epoch: AtomicU64,
     durable: AtomicU64,
     /// Where the unreadable end of a frozen chunk starts.
     frozen_at: AtomicU64,
@@ -167,6 +174,7 @@ impl Chunk {
             len: AtomicU64::new(m.len),
             records: AtomicU64::new(m.records),
             sealed: AtomicBool::new(m.sealed),
+            epoch: AtomicU64::new(m.epoch),
             durable: AtomicU64::new(m.len),
             frozen_at: AtomicU64::new(NOT_FROZEN),
             deleted: RwLock::new(false),
@@ -179,6 +187,7 @@ impl Chunk {
             len: self.len.load(Ordering::Acquire),
             records: self.records.load(Ordering::Acquire),
             sealed: self.sealed.load(Ordering::Acquire),
+            epoch: self.epoch.load(Ordering::Acquire),
         }
     }
 
@@ -223,6 +232,9 @@ pub struct ChunkStore<'pool> {
     /// Id of the next chunk; held while creating chunks.
     next_id: Mutex<u64>,
     first_id: AtomicU64,
+    epoch: AtomicU64,
+    /// Shared by the changes of the current writer, exclusive to replace it.
+    epoch_lock: RwLock<()>,
     recovery: Recovery,
 }
 
@@ -300,10 +312,11 @@ impl<'pool> ChunkStore<'pool> {
         };
         let (chunks_zap, trash_zap) = (root(KEY_CHUNKS)?, root(KEY_TRASH)?);
         let next_id = Mutex::new(root(KEY_NEXT_ID)?);
-        let first_id = match os.zap_lookup_u64(ROOT_ZAP, KEY_FIRST) {
-            Err(e) if e.is_not_found() => 0,
-            r => r?,
+        let optional = |key| match os.zap_lookup_u64(ROOT_ZAP, key) {
+            Err(e) if e.is_not_found() => Ok(0),
+            r => r,
         };
+        let (first_id, epoch) = (optional(KEY_FIRST)?, optional(KEY_EPOCH)?);
         let mut store = ChunkStore {
             options,
             chunks_zap,
@@ -311,6 +324,8 @@ impl<'pool> ChunkStore<'pool> {
             chunks: RwLock::default(),
             next_id,
             first_id: AtomicU64::new(first_id),
+            epoch: AtomicU64::new(epoch),
+            epoch_lock: RwLock::new(()),
             recovery: Recovery {
                 replayed_log_records: os.replayed_records(),
                 skipped_log_records: os.skipped_records(),
@@ -382,6 +397,7 @@ impl<'pool> ChunkStore<'pool> {
                 len: 0,
                 records: 0,
                 sealed: false,
+                epoch: 0,
             };
             return frozen(nothing, 0, done);
         };
@@ -559,6 +575,51 @@ impl<'pool> ChunkStore<'pool> {
         self.create_at(Some(id), 1, true).map(|_| ())
     }
 
+    /// The epoch of the last writer that called [`ChunkStore::fence`]. Zero
+    /// if there was none.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Take the store over from the writers of earlier epochs: once this
+    /// returns, their calls to [`ChunkStore::at_epoch`] have either finished
+    /// or fail. Durable on return.
+    ///
+    /// `epoch` must be greater than the current one, or this fails with
+    /// [`Error::Fenced`]. So only one writer can get a given epoch.
+    pub fn fence(&self, epoch: u64) -> Result<()> {
+        let _alone = self
+            .epoch_lock
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if epoch <= self.epoch() {
+            return Err(Error::Fenced(self.epoch()));
+        }
+        let mut tx = self.os.tx();
+        tx.hold_zap(ROOT_ZAP, true, Some(KEY_EPOCH));
+        let mut tx = tx.assign()?;
+        tx.zap_update_u64(ROOT_ZAP, KEY_EPOCH, epoch)?;
+        tx.commit_sync();
+        self.epoch.store(epoch, Ordering::Release);
+        Ok(())
+    }
+
+    /// Run `f` if `epoch` is still the current one, or fail with
+    /// [`Error::Fenced`]. No other writer can take over while it runs.
+    ///
+    /// Calls that do not go through this are not checked. `f` must not call
+    /// this or [`ChunkStore::fence`] on the same store.
+    pub fn at_epoch<T>(&self, epoch: u64, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let _shared = self
+            .epoch_lock
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.epoch() != epoch {
+            return Err(Error::Fenced(self.epoch()));
+        }
+        f(self)
+    }
+
     /// The id that the next chunk gets by default.
     pub fn next_chunk(&self) -> ChunkId {
         ChunkId(*lock(&self.next_id))
@@ -634,6 +695,8 @@ impl<'pool> ChunkStore<'pool> {
                 len: 0,
                 records: 0,
                 sealed: false,
+                // A copy to fill again says nothing until it is sealed.
+                epoch: if reuse { 0 } else { self.epoch() },
             };
             let object =
                 tx.create_object_with(data_type, self.options.block_size, META_LEN as u16)?;
@@ -735,19 +798,30 @@ impl<'pool> ChunkStore<'pool> {
     /// Durable on return, along with every record of the chunk. Sealing a
     /// sealed chunk does nothing.
     pub fn seal(&self, id: ChunkId) -> Result<u64> {
+        let sealed = self.info(id)?;
+        if sealed.sealed {
+            return Ok(sealed.len);
+        }
+        self.seal_at(id, self.epoch())
+    }
+
+    /// Seal a chunk with a given epoch, even if it has a seal of another one.
+    pub(crate) fn seal_at(&self, id: ChunkId, epoch: u64) -> Result<u64> {
         let chunk = self.chunk(id)?;
         let _alive = chunk.alive()?;
         let _writer = lock(&chunk.writer);
         let mut meta = chunk.meta();
-        if !meta.sealed {
+        if !meta.sealed || meta.epoch != epoch {
             chunk.check_not_frozen()?;
             meta.sealed = true;
+            meta.epoch = epoch;
             let mut tx = self.os.tx();
             tx.hold_bonus(chunk.object);
             let mut tx = tx.assign()?;
             tx.write_bonus(chunk.object, &meta.encode())?;
             tx.commit_sync();
             chunk.durable.store(meta.len, Ordering::Release);
+            chunk.epoch.store(epoch, Ordering::Release);
             chunk.sealed.store(true, Ordering::Release);
         }
         Ok(meta.len)
@@ -954,6 +1028,7 @@ impl<'pool> ChunkStore<'pool> {
             durable_len: chunk.durable.load(Ordering::Acquire),
             records: m.records,
             sealed: m.sealed,
+            epoch: m.epoch,
             frozen: chunk.frozen(),
             object: chunk.object,
         })
