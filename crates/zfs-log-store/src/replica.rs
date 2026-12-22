@@ -8,11 +8,18 @@
 //! the chunk where it is and goes on with a new chunk. So only the last chunk
 //! ever needs an agreement on its length, and everything before it is
 //! immutable: repairing a copy is only copying bytes.
+//!
+//! Each writer takes an *epoch*, greater than the previous ones, and records
+//! it in the stores before anything else. They refuse the changes of older
+//! writers from then on. A chunk keeps the epoch of the writer that created or
+//! sealed it, so that a store that missed a change of writer cannot mislead
+//! the next one: what a later writer did always wins.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::store::{check_append, encode_all};
-use crate::{ChunkId, ChunkStore, Error, Result, HEADER_LEN, MAX_APPEND};
+use crate::{ChunkId, ChunkInfo, ChunkStore, Error, Result, HEADER_LEN, MAX_APPEND};
 
 /// Copy a chunk in appends of about this size.
 const COPY_BATCH: usize = 4 << 20;
@@ -45,10 +52,18 @@ struct Tail {
     members: Vec<usize>,
 }
 
+/// The final length of a chunk, and the epoch of the writer that chose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Seal {
+    epoch: u64,
+    len: u64,
+}
+
 /// An append-only log replicated on several [`ChunkStore`]s.
 ///
-/// There must be only one `ReplicatedLog` at a time for a set of stores, and
-/// nothing else may use these stores: nothing here stops a second writer.
+/// Opening the log takes it over: the previous `ReplicatedLog` on these
+/// stores, if there is still one, fails with [`Error::Fenced`] from its next
+/// change on. Nothing else may change these stores.
 pub struct ReplicatedLog<'s, 'pool> {
     stores: Vec<&'s ChunkStore<'pool>>,
     up: Vec<bool>,
@@ -56,11 +71,22 @@ pub struct ReplicatedLog<'s, 'pool> {
     tail: Option<Tail>,
     /// The end of the log is not agreed on: recover it before an append.
     unsettled: bool,
+    /// Sealing a chunk failed halfway. An epoch seals a chunk at one length
+    /// only, so trying again takes a new one.
+    halfway: bool,
+    epoch: u64,
+    /// Whether each store has recorded this epoch.
+    held: Vec<bool>,
+    /// Epoch of the writer that took over, or zero.
+    fenced: AtomicU64,
 }
 
 impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
     /// Open the log that `stores` hold together, all empty for a new one.
-    /// Settles the end of the log if the previous writer crashed.
+    /// Takes over from the previous writer, and settles the end of the log.
+    ///
+    /// Fails with [`Error::Fenced`] if another writer does the same at the
+    /// same time. It may be that both fail: try again after a random delay.
     ///
     /// `min_copies` must be a majority of the stores, so that any two sets of
     /// that many stores share one. It must be the same every time.
@@ -84,22 +110,111 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         if stores.windows(2).any(|w| w[0].options() != w[1].options()) {
             return Err(Error::Invalid("the stores have different options"));
         }
+        // A previous writer has its epoch in `min_copies` stores, so in one
+        // of these at least.
+        let in_use = stores.iter().zip(&up).filter(|(_, &up)| up);
+        let last = in_use.map(|(s, _)| s.epoch()).max().unwrap_or(0);
         let mut log = ReplicatedLog {
+            epoch: last + 1,
+            held: vec![false; stores.len()],
+            fenced: AtomicU64::new(0),
             stores,
             up,
             min_copies,
             tail: None,
             unsettled: true,
+            halfway: false,
         };
+        log.enough(log.up().len())?;
+        for i in log.up() {
+            match log.take(i) {
+                Err(e @ Error::Fenced(_)) => return Err(e),
+                Err(_) => log.up[i] = false,
+                Ok(()) => {}
+            }
+        }
         log.settle()?;
         Ok(log)
+    }
+
+    /// The number of this writer: greater than that of any previous one.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Fence off the previous writers from store `i`.
+    fn take(&mut self, i: usize) -> Result<()> {
+        if !self.held[i] {
+            self.stores[i].fence(self.epoch)?;
+            self.held[i] = true;
+        }
+        Ok(())
+    }
+
+    /// Take a new epoch, greater than `above`, if the stores still have the
+    /// current one.
+    fn renew(&mut self, above: u64) -> Result<()> {
+        let mut current = self.up();
+        current.retain(|&i| self.held[i] && self.stores[i].epoch() == self.epoch);
+        if current.len() < self.min_copies {
+            let other = self.up().into_iter().map(|i| self.stores[i].epoch());
+            if let Some(epoch) = other.max().filter(|&e| e > self.epoch) {
+                self.fenced.store(epoch, Ordering::Relaxed);
+            }
+            return self.enough(current.len());
+        }
+        self.epoch = self.epoch.max(above) + 1;
+        self.held.fill(false);
+        for i in self.up() {
+            match self.take(i) {
+                Err(Error::Fenced(epoch)) => {
+                    self.fenced.store(epoch, Ordering::Relaxed);
+                    return Err(Error::Fenced(epoch));
+                }
+                Err(_) => self.up[i] = false,
+                Ok(()) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Change store `i`, unless another writer took over. Every change goes
+    /// through this.
+    fn change<T>(&self, i: usize, f: impl FnOnce(&ChunkStore) -> Result<T>) -> Result<T> {
+        let done = self.stores[i].at_epoch(self.epoch, f);
+        if let Err(Error::Fenced(epoch)) = done {
+            self.fenced.store(epoch, Ordering::Relaxed);
+        }
+        done
+    }
+
+    fn check_not_fenced(&self) -> Result<()> {
+        match self.fenced.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            epoch => Err(Error::Fenced(epoch)),
+        }
     }
 
     /// Stop using a store, or use it again. A store that comes back takes
     /// part in the next chunk; [`ReplicatedLog::heal`] gives it what it
     /// missed.
-    pub fn set_up(&mut self, store: usize, up: bool) {
+    ///
+    /// If this fails, the store stays out of use.
+    pub fn set_up(&mut self, store: usize, up: bool) -> Result<()> {
         if self.up[store] != up {
+            if up {
+                self.check_not_fenced()?;
+                match self.take(store) {
+                    // Someone tried to take the log over, and only got here.
+                    Err(Error::Fenced(epoch)) => {
+                        self.tail = None;
+                        self.unsettled = true;
+                        self.renew(epoch)?;
+                        self.take(store)?;
+                    }
+                    r => r?,
+                }
+            }
             self.up[store] = up;
             self.tail = None;
             self.unsettled = true;
@@ -107,6 +222,7 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
             // end of the log cannot be read.
             let _ = self.settle();
         }
+        Ok(())
     }
 
     fn up(&self) -> Vec<usize> {
@@ -114,6 +230,7 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
     }
 
     fn enough(&self, have: usize) -> Result<()> {
+        self.check_not_fenced()?;
         if have < self.min_copies {
             let need = self.min_copies;
             return Err(Error::NotEnoughCopies { have, need });
@@ -130,8 +247,10 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
     /// are committed on return: on disk in `min_copies` stores at least.
     ///
     /// After [`Error::NotEnoughCopies`] nobody knows: the records may be in
-    /// the log or not once enough stores are back.
+    /// the log or not once enough stores are back. After [`Error::Fenced`]
+    /// neither, but the new writer knows.
     pub fn append_batch(&mut self, records: &[&[u8]]) -> Result<Vec<Position>> {
+        self.check_not_fenced()?;
         let size = check_append(records)? as u64;
         let capacity = self.stores[0].options().chunk_capacity;
         if size > capacity {
@@ -147,12 +266,13 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         };
         let mut raw = Vec::new();
         let offsets = encode_all(&mut raw, tail.id, tail.len, records);
-        let stores = &self.stores;
+        let log = &*self;
         let acks: Vec<bool> = std::thread::scope(|s| {
             let append = |i: usize| {
-                let store = stores[i];
-                let done = store.append_raw(tail.id, tail.len, &raw);
-                done.and_then(|()| store.sync(tail.id)).is_ok()
+                let done = log.change(i, |s| s.append_raw(tail.id, tail.len, &raw));
+                // If another writer takes over before this, it finds the
+                // records in the store.
+                done.and_then(|()| log.stores[i].sync(tail.id)).is_ok()
             };
             let (first, others) = tail.members.split_first().unwrap();
             let others: Vec<_> = others.iter().map(|&i| s.spawn(move || append(i))).collect();
@@ -164,7 +284,9 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         if acked < tail.members.len() {
             self.unsettled = true;
         }
-        self.enough(acked)?;
+        if acked < self.min_copies {
+            self.enough(acked)?;
+        }
         let chunk = tail.id;
         if !self.unsettled {
             let len = tail.len + size;
@@ -191,7 +313,7 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         let id = up.iter().map(|&i| self.stores[i].next_chunk()).max();
         let id = id.unwrap_or(ChunkId(0));
         let mut members = up;
-        members.retain(|&i| self.stores[i].create_chunks_from(id, 1).is_ok());
+        members.retain(|&i| self.change(i, |s| s.create_chunks_from(id, 1)).is_ok());
         if members.len() < self.min_copies {
             // Some stores have the chunk: seal it before going on.
             self.unsettled = true;
@@ -214,24 +336,20 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         all.filter(|&id| id >= first).collect()
     }
 
-    /// The length of a chunk that `min_copies` stores sealed. It never
-    /// changes again.
-    fn settled_len(&self, id: ChunkId) -> Option<u64> {
-        let sealed = self.sealed_lens(id);
-        let votes = |len: u64| sealed.iter().filter(|&&l| l == len).count();
-        sealed
-            .iter()
-            .copied()
-            .find(|&l| votes(l) >= self.min_copies)
+    /// The seal of a chunk, if `min_copies` stores have the same one, of the
+    /// same epoch. The length never changes again.
+    fn settled(&self, id: ChunkId) -> Option<Seal> {
+        let (seal, votes) = self.most_common_seal(id)?;
+        (votes >= self.min_copies).then_some(seal)
     }
 
-    fn sealed_lens(&self, id: ChunkId) -> Vec<u64> {
+    fn most_common_seal(&self, id: ChunkId) -> Option<(Seal, usize)> {
         let infos = self.up().into_iter().map(|i| self.stores[i].info(id));
-        infos
-            .flatten()
-            .filter(|i| i.sealed)
-            .map(|i| i.len)
-            .collect()
+        let sealed = infos.flatten().filter(|i| i.sealed);
+        let seals = sealed.map(|ChunkInfo { epoch, len, .. }| Seal { epoch, len });
+        let seals: Vec<Seal> = seals.collect();
+        let votes = |s: &Seal| seals.iter().filter(|&o| o == s).count();
+        seals.iter().map(|s| (*s, votes(s))).max_by_key(|&(_, v)| v)
     }
 
     /// Make the stores agree on every chunk: seal, at the same length and in
@@ -241,8 +359,12 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
             return Ok(());
         }
         self.enough(self.up().len())?;
+        if self.halfway {
+            self.renew(0)?;
+            self.halfway = false;
+        }
         for id in self.chunks() {
-            if self.settled_len(id).is_none() {
+            if self.settled(id).is_none() {
                 self.settle_chunk(id)?;
             }
         }
@@ -250,61 +372,65 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         Ok(())
     }
 
-    fn settle_chunk(&self, id: ChunkId) -> Result<()> {
-        // A sealed copy was as long as the longest one that a majority had,
-        // so it has all that is committed. If the seal was not finished,
-        // finish it. Two different ones mean that two recoveries were
-        // interrupted, each without the store of the other.
-        let sealed: BTreeSet<u64> = self.sealed_lens(id).into_iter().collect();
-        if sealed.len() > 1 {
-            return Err(Error::Conflict(id));
-        }
-        let mut lens = Vec::new();
+    /// Choose the length of a chunk, and seal it in `min_copies` stores at
+    /// least.
+    fn settle_chunk(&mut self, id: ChunkId) -> Result<Seal> {
+        // Epoch, sealed or not, length.
+        let mut copies = Vec::new();
         for i in self.up() {
             match self.stores[i].info(id) {
                 // The end of this copy is not known: it does not count.
                 Ok(info) if info.frozen => {}
-                Ok(info) => lens.push(info.len),
-                Err(Error::NoChunk(_)) => lens.push(0),
+                Ok(info) => copies.push((info.epoch, info.sealed, info.len)),
+                Err(Error::NoChunk(_)) => copies.push((0, false, 0)),
                 Err(_) => {}
             }
         }
-        // Whatever is committed is in one of any `min_copies` stores. The
-        // copies are prefixes of each other, so the longest has it all. The
-        // records that were not committed are now: nobody was told otherwise.
-        self.enough(lens.len())?;
-        let len = sealed.first().or(lens.iter().max()).copied().unwrap_or(0);
-        let copies = self.up().into_iter();
-        let done = copies.filter(|&i| self.complete(i, id, len).is_ok());
-        self.enough(done.count())
+        // Whatever is committed or settled is in one of any `min_copies`
+        // stores, and none of them takes changes from older writers any more.
+        // The last writer that touched the chunk knew what was settled before
+        // it: only its copies matter. If it sealed one, that length may be
+        // settled. If not, the longest has all that it committed. The records
+        // that it did not commit are now: nobody was told otherwise.
+        self.enough(copies.len())?;
+        let (_, _, len) = copies.into_iter().max().unwrap_or_default();
+        let epoch = self.epoch;
+        let seal = Seal { epoch, len };
+        self.halfway = true;
+        let up = self.up().into_iter();
+        let done = up.filter(|&i| self.complete(i, id, seal).is_ok()).count();
+        self.enough(done)?;
+        self.halfway = false;
+        Ok(seal)
     }
 
     /// Give store `i` the whole of a chunk, and seal it.
-    fn complete(&self, i: usize, id: ChunkId, len: u64) -> Result<()> {
-        let store = self.stores[i];
-        let mut have = match store.info(id) {
-            Ok(info) if info.sealed && info.len == len => return Ok(()),
+    fn complete(&self, i: usize, id: ChunkId, seal: Seal) -> Result<()> {
+        let Seal { epoch, len } = seal;
+        let mut have = match self.stores[i].info(id) {
+            Ok(info) if info.sealed && info.len == len => len,
             // It has records that are not in the log, or an unknown end.
             // There is nothing to save in it: the other copies have it all.
             Ok(info) if info.sealed || info.frozen || info.len > len => {
-                store.delete(id)?;
-                store.recreate_chunk(id)?;
+                self.change(i, |s| {
+                    s.delete(id)?;
+                    s.recreate_chunk(id)
+                })?;
                 0
             }
             Ok(info) => info.len,
             Err(Error::NoChunk(_)) => {
-                store.recreate_chunk(id)?;
+                self.change(i, |s| s.recreate_chunk(id))?;
                 0
             }
             Err(e) => return Err(e),
         };
         while have < len {
             let raw = self.fetch(id, have, len, Some(i))?;
-            store.append_raw(id, have, &raw)?;
+            self.change(i, |s| s.append_raw(id, have, &raw))?;
             have += raw.len() as u64;
         }
-        store.seal(id)?;
-        Ok(())
+        self.change(i, |s| s.seal_at(id, epoch).map(|_| ()))
     }
 
     /// Whole records of a chunk from offset `at`, some or all up to `len`,
@@ -347,12 +473,13 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
             _ if !self.chunks().contains(&id) => return Err(Error::NoChunk(id)),
             _ => {}
         }
-        let have = self.sealed_lens(id).len();
         let need = self.min_copies;
-        match self.settled_len(id) {
-            Some(len) => Ok(len),
-            None if have >= need => Err(Error::Conflict(id)),
-            None => Err(Error::NotEnoughCopies { have, need }),
+        match self.most_common_seal(id) {
+            Some((seal, votes)) if votes >= need => Ok(seal.len),
+            other => {
+                let have = other.map_or(0, |(_, votes)| votes);
+                Err(Error::NotEnoughCopies { have, need })
+            }
         }
     }
 
@@ -376,14 +503,25 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         }
     }
 
-    /// Delete every chunk before `first`. Durable in `min_copies` stores on
-    /// return. The others follow in [`ReplicatedLog::heal`].
+    /// Delete every chunk before `first`, which is at most the one after the
+    /// last. Durable in `min_copies` stores on return. The others follow in
+    /// [`ReplicatedLog::heal`]. If this fails, it may still happen later.
     pub fn trim(&mut self, first: ChunkId) -> Result<()> {
+        self.check_not_fenced()?;
         if self.tail.as_ref().is_some_and(|t| t.id < first) {
             self.finish_tail()?;
         }
+        self.settle()?;
+        // The stores may not all know the writers that came after this one.
+        // This one can only delete what it knows.
+        let last = self.chunks().pop_last();
+        if first > last.map_or(self.first_chunk(), |id| ChunkId(id.0 + 1)) {
+            return Err(Error::Invalid("trim past the end of the log"));
+        }
         let up = self.up().into_iter();
-        let done = up.filter(|&i| self.stores[i].trim(first).is_ok()).count();
+        let done = up
+            .filter(|&i| self.change(i, |s| s.trim(first)).is_ok())
+            .count();
         self.enough(done)
     }
 
@@ -399,43 +537,49 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
         let first = self.first_chunk();
         let mut report = HealReport::default();
         for i in self.up() {
-            self.stores[i].trim(first)?;
+            self.change(i, |s| s.trim(first))?;
         }
         for id in self.chunks() {
-            let Ok(len) = self.settle_again(id, &mut report) else {
+            let Ok(seal) = self.settle_again(id, &mut report) else {
                 report.failed_chunks.push(id);
                 continue;
             };
             let mut healthy = true;
             for i in self.up() {
-                healthy &= self.heal_copy(i, id, len, &mut report).is_ok();
+                healthy &= self.heal_copy(i, id, seal, &mut report).is_ok();
             }
             if !healthy {
                 report.failed_chunks.push(id);
             }
         }
+        self.check_not_fenced()?;
         Ok(report)
     }
 
-    /// The length of a chunk, settled again if so many copies were lost that
-    /// it no longer is.
-    fn settle_again(&self, id: ChunkId, report: &mut HealReport) -> Result<u64> {
-        if let Some(len) = self.settled_len(id) {
-            return Ok(len);
+    /// The seal of a chunk, settled again if so many copies were lost that it
+    /// no longer is.
+    fn settle_again(&mut self, id: ChunkId, report: &mut HealReport) -> Result<Seal> {
+        if let Some(seal) = self.settled(id) {
+            return Ok(seal);
+        }
+        if self.halfway {
+            self.renew(0)?;
+            self.halfway = false;
         }
         let mut lost = self.up();
         lost.retain(|&i| self.stores[i].info(id).is_err());
-        self.settle_chunk(id)?;
+        let seal = self.settle_chunk(id)?;
         lost.retain(|&i| self.stores[i].info(id).is_ok());
         report.copied_chunks += lost.len() as u64;
-        self.settled_len(id).ok_or(Error::Conflict(id))
+        Ok(seal)
     }
 
-    fn heal_copy(&self, i: usize, id: ChunkId, len: u64, report: &mut HealReport) -> Result<()> {
+    fn heal_copy(&self, i: usize, id: ChunkId, seal: Seal, report: &mut HealReport) -> Result<()> {
         let store = self.stores[i];
-        let good = |s: &ChunkStore| s.info(id).is_ok_and(|i| i.sealed && i.len == len);
-        if !good(store) {
-            self.complete(i, id, len)?;
+        let same = |s: &ChunkStore| s.info(id).is_ok_and(|i| i.sealed && i.len == seal.len);
+        let copied = !same(store);
+        self.complete(i, id, seal)?;
+        if copied {
             report.copied_chunks += 1;
             return Ok(());
         }
@@ -445,7 +589,7 @@ impl<'s, 'pool> ReplicatedLog<'s, 'pool> {
                 let at = range.start + raw.len() as u64;
                 raw.extend(self.fetch(id, at, range.end, Some(i))?);
             }
-            store.repair(id, range.start, &raw)?;
+            self.change(i, |s| s.repair(id, range.start, &raw))?;
             report.repaired_ranges += 1;
         }
         Ok(())

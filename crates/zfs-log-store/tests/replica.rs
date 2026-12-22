@@ -120,11 +120,11 @@ fn goes_on_without_a_store_and_heals_it() {
     assert!(next.chunk > at.chunk, "the log moved on");
 
     // Another one is away for a while.
-    log.set_up(2, false);
+    log.set_up(2, false).unwrap();
     for i in 12..60 {
         log.append(&record(i)).unwrap();
     }
-    log.set_up(2, true);
+    log.set_up(2, true).unwrap();
     log.append(&record(60)).unwrap();
     let want: Vec<_> = (0..61).collect();
     assert_eq!(seqs(&log), want);
@@ -135,10 +135,125 @@ fn goes_on_without_a_store_and_heals_it() {
 
     // Any one store can go now.
     for i in 0..3 {
-        log.set_up(i, false);
+        log.set_up(i, false).unwrap();
         assert_eq!(seqs(&log), want);
-        log.set_up(i, true);
+        log.set_up(i, true).unwrap();
     }
+}
+
+#[test]
+fn a_new_writer_fences_the_old_one() {
+    let p = pools("fence", 3);
+    let stores = p.stores();
+    let refs = || stores.iter().collect::<Vec<_>>();
+    let mut old = ReplicatedLog::open(refs(), 2).unwrap();
+    let first = old.append(&record(0)).unwrap();
+    // Store 0 does not know about the new writer.
+    let mut new = ReplicatedLog::open_with(refs(), vec![false, true, true], 2).unwrap();
+    assert!(new.epoch() > old.epoch());
+    let fenced = Error::Fenced(new.epoch());
+    assert_eq!(old.append(&record(100)), Err(fenced.clone()));
+    assert_eq!(old.append(&record(101)), Err(fenced.clone()));
+    assert_eq!(old.trim(ChunkId(9)), Err(fenced.clone()));
+    assert_eq!(old.heal(), Err(fenced));
+    assert_eq!(old.read(first).unwrap(), record(0), "reading still works");
+    new.append(&record(1)).unwrap();
+    // What the old one left in store 0 is not in the log.
+    assert!(stores[0].info(first.chunk).unwrap().records > 1);
+    new.set_up(0, true).unwrap();
+    new.append(&record(2)).unwrap();
+    new.heal().unwrap();
+    assert_eq!(seqs(&new), [0, 1, 2]);
+    assert_identical(&stores);
+
+    // The stores remember.
+    let epoch = new.epoch();
+    drop((old, new));
+    drop(stores);
+    let store = ChunkStore::open(&p.pools[1], "s").unwrap();
+    assert_eq!(store.epoch(), epoch);
+    assert_eq!(store.fence(epoch), Err(Error::Fenced(epoch)));
+    let append = |e| store.at_epoch(e, |s| s.create_chunk());
+    assert_eq!(append(epoch - 1), Err(Error::Fenced(epoch)));
+    append(epoch).unwrap();
+}
+
+/// An old writer still changes a store that missed the takeover. The next
+/// recovery sees that store, and must not believe it.
+#[test]
+fn an_old_writer_does_not_mislead_a_recovery() {
+    let p = pools("mislead", 3);
+    let stores = p.stores();
+    let refs = || stores.iter().collect::<Vec<_>>();
+    let mut old = ReplicatedLog::open(refs(), 2).unwrap();
+    old.append(&record(0)).unwrap();
+    // Seal this chunk everywhere: only the next one is in doubt.
+    old.heal().unwrap();
+    let mut new = ReplicatedLog::open_with(refs(), vec![false, true, true], 2).unwrap();
+    let at = new.append(&record(1)).unwrap();
+    // The old one loses store 1, and settles the log with what it sees.
+    old.set_up(1, false).unwrap();
+    let copy = stores[0].info(at.chunk).unwrap();
+    assert!(copy.sealed && copy.records == 1);
+    assert_eq!(new.append(&record(2)).unwrap().chunk, at.chunk);
+    drop(new);
+    let log = ReplicatedLog::open_with(refs(), vec![true, true, false], 2).unwrap();
+    assert_eq!(seqs(&log), [0, 1, 2]);
+}
+
+/// Writers that take over from each other all the time.
+#[test]
+fn racing_writers() {
+    let p = pools("race", 3);
+    let stores = p.stores();
+    let committed = std::sync::Mutex::new(Vec::new());
+    let takeovers = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for w in 0..3u64 {
+            let (stores, committed, takeovers) = (&stores, &committed, &takeovers);
+            s.spawn(move || {
+                let mut rng = Rng(w + 1);
+                let mut seq = w << 32;
+                for _ in 0..25 {
+                    std::thread::sleep(std::time::Duration::from_millis(rng.below(200) as u64));
+                    let mut log = match ReplicatedLog::open(stores.iter().collect(), 2) {
+                        Ok(log) => log,
+                        Err(Error::Fenced(_)) => continue,
+                        Err(e) => panic!("{e}"),
+                    };
+                    takeovers.fetch_add(1, Ordering::Relaxed);
+                    for _ in 0..rng.below(40) {
+                        seq += 1;
+                        match log.append(&record(seq)) {
+                            Ok(at) => committed.lock().unwrap().push((at, seq)),
+                            Err(Error::Fenced(_)) => break,
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut log = ReplicatedLog::open(stores.iter().collect(), 2).unwrap();
+    let mut committed = committed.into_inner().unwrap();
+    committed.sort();
+    println!(
+        "{} takeovers, {} records",
+        takeovers.into_inner(),
+        committed.len()
+    );
+    assert!(committed.len() > 20);
+    for &(at, seq) in &committed {
+        assert!(log.read(at).unwrap() == record(seq), "{at:?}");
+    }
+    let all = seqs(&log);
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len());
+    for w in 0..3 {
+        let own: Vec<_> = all.iter().filter(|&&s| s >> 32 == w).collect();
+        assert!(own.windows(2).all(|p| p[0] < p[1]));
+    }
+    log.heal().unwrap();
+    assert_identical(&stores);
 }
 
 /// Copying takes several records at a time, up to the size of an append.
@@ -168,11 +283,11 @@ fn without_a_majority_nothing_is_committed() {
     let stores = p.stores();
     let mut log = ReplicatedLog::open(stores.iter().collect(), 2).unwrap();
     log.append(&record(0)).unwrap();
-    log.set_up(0, false);
-    log.set_up(1, false);
+    log.set_up(0, false).unwrap();
+    log.set_up(1, false).unwrap();
     let refused = Err(Error::NotEnoughCopies { have: 1, need: 2 });
     assert_eq!(log.append(&record(1)), refused);
-    log.set_up(1, true);
+    log.set_up(1, true).unwrap();
     log.append(&record(2)).unwrap();
     assert_eq!(seqs(&log), [0, 2]);
 }
@@ -262,13 +377,13 @@ fn trimmed_chunks_do_not_come_back() {
     let stores = p.stores();
     let mut log = ReplicatedLog::open(stores.iter().collect(), 2).unwrap();
     let at: Vec<_> = (0..60).map(|i| log.append(&record(i)).unwrap()).collect();
-    log.set_up(0, false);
+    log.set_up(0, false).unwrap();
     let first = at[40].chunk;
     log.trim(first).unwrap();
     let kept: Vec<_> = (0..60).filter(|&i| at[i as usize].chunk >= first).collect();
     assert_eq!(seqs(&log), kept);
     assert!(stores[0].chunks()[0] < first);
-    log.set_up(0, true);
+    log.set_up(0, true).unwrap();
     assert_eq!(seqs(&log), kept);
     assert_eq!(log.read(at[0]), Err(Error::NoChunk(at[0].chunk)));
     log.heal().unwrap();
@@ -276,7 +391,12 @@ fn trimmed_chunks_do_not_come_back() {
     assert_eq!(stores[0].chunks()[0], first);
     assert!(stores[0].recreate_chunk(ChunkId(1)).is_err());
     // The stores remember, even all emptied.
-    log.trim(ChunkId(1000)).unwrap();
+    let end = ChunkId(at[59].chunk.0 + 1);
+    assert!(matches!(
+        log.trim(ChunkId(end.0 + 1)),
+        Err(Error::Invalid(_))
+    ));
+    log.trim(end).unwrap();
     assert_eq!(seqs(&log), []);
     drop(log);
     drop(stores);
@@ -286,7 +406,7 @@ fn trimmed_chunks_do_not_come_back() {
         .map(|p| ChunkStore::open(p, "s").unwrap())
         .collect();
     let mut log = ReplicatedLog::open(stores.iter().collect(), 2).unwrap();
-    assert!(log.append(b"next").unwrap().chunk >= ChunkId(1000));
+    assert!(log.append(b"next").unwrap().chunk >= end);
 }
 
 /// Stores come and go, writers crash halfway through an append, copies are
@@ -305,6 +425,7 @@ fn random_failures() {
     let refs = || stores.iter().collect::<Vec<_>>();
     let mut log = ReplicatedLog::open(refs(), 2).unwrap();
     let mut up = [true; 3];
+    let mut zombie = None;
     // Position of each committed record, by number.
     let mut committed: Vec<(u64, Position)> = Vec::new();
     let mut unknown = BTreeSet::new();
@@ -326,15 +447,17 @@ fn random_failures() {
             10..=12 => {
                 let i = rng.below(3);
                 up[i] = !up[i];
-                log.set_up(i, up[i]);
+                log.set_up(i, up[i]).unwrap();
             }
             13..=14 => {
-                // The writer crashes: its last append reached some stores.
-                drop(log);
+                // Another writer takes over. The old one crashed, and its last
+                // append reached some stores, or it is only slow, and does not
+                // know that it is replaced.
+                zombie = (rng.below(2) == 0).then_some(log);
                 let infos = |id| stores.iter().flat_map(move |s| s.info(id));
                 let last = stores.iter().filter_map(|s| s.chunks().pop()).max();
                 let tail = last.filter(|&id| infos(id).all(|i| !i.sealed));
-                if let Some(id) = tail {
+                if let Some(id) = tail.filter(|_| zombie.is_none()) {
                     let end = infos(id).map(|i| i.len).max().unwrap();
                     for (s, _) in stores.iter().zip(up).filter(|(_, up)| *up) {
                         // An append only goes where the previous ones went.
@@ -361,6 +484,15 @@ fn random_failures() {
                 let chunks = stores[i].chunks();
                 if !chunks.is_empty() && rng.below(2) == 0 {
                     stores[i].delete(chunks[rng.below(chunks.len())]).unwrap();
+                }
+            }
+            18 => {
+                if let Some(old) = &mut zombie {
+                    let i = rng.below(3);
+                    let _ = old.set_up(i, rng.below(2) == 0);
+                    old.append(&record(next)).unwrap_err();
+                    next += 1;
+                    old.trim(trimmed).unwrap_err();
                 }
             }
             17 if up.iter().filter(|u| **u).count() >= 2 => {
