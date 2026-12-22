@@ -10,8 +10,8 @@ nix run .#logstore
 ## 1. Scope
 
 This is the storage engine of one machine, the lowest layer of a log system.
-Naming logs, replicating them and splitting them into chunks belong to the
-layers above. The engine offers few operations: create a chunk, append to it,
+Naming logs belongs to the layers above. `ReplicatedLog` (section 7) is a
+first such layer: one log, cut into chunks, on several stores. The engine offers few operations: create a chunk, append to it,
 make it durable, read any record, seal it, delete it as a whole. Nothing is
 overwritten.
 
@@ -39,7 +39,7 @@ log at once, then to its final place with the transaction group. Large appends
 avoid most of it: the whole blocks they cover go straight to their final
 place, and the log only gets a pointer to them (`WR_INDIRECT`). Only the
 partial blocks at both ends are written twice. Batching appends up to a few
-blocks before a `sync` is what makes the difference (section 7). With a log
+blocks before a `sync` is what makes the difference (section 8). With a log
 vdev (SLOG), ZFS prefers to write everything there first, for the latency.
 
 ## 3. Layout
@@ -175,7 +175,59 @@ perfectly valid for ZFS, so a scrub does not see it, and `block_sums` does.
 The checksums cover the compressed blocks: both stores need the same block
 size, dataset properties and sector size. Encrypted copies never match.
 
-## 7. Numbers
+## 7. Several copies
+
+`ReplicatedLog` keeps one log on several stores, each on its own pool. The log
+is the chunks of the stores, in the order of their ids, with the same bytes
+everywhere. A record is **committed** once `min_copies` stores have it on
+disk: a majority, for example two out of three.
+
+Chunks make failures simple. When a store misses an append, the log does not
+wait for it, and does not change its past either: it **seals the chunk and goes
+on with a new one**. So the stores only ever have to agree on the length of the
+last chunk. Everything before it is immutable, and repairing a copy is only
+copying bytes.
+
+Agreeing on the last chunk ("settling" it) happens after a failure, and when a
+new writer opens the log:
+
+1. `append_raw` only appends at the exact end of a copy, so the copies are
+   prefixes of each other.
+2. A committed record is in `min_copies` stores, and any other `min_copies`
+   stores include one of those. So the longest copy among them has every
+   committed record.
+3. The others are completed from it, and `min_copies` at least are sealed at
+   that length. It is final from then on.
+
+The last append of a writer that crashed may be committed by this, or not. The
+writer got no answer, and it will be one or the other for good.
+
+`heal` brings a store up to date: trims it missed, chunks it does not have,
+records that only it has and that were never committed, damaged blocks. Trims
+are recorded in each store (`ChunkStore::trim`), so an old chunk cannot come
+back with a store that was away.
+
+What it does not do:
+
+- **It tolerates `stores - min_copies` failures at a time**, and a store that
+  lost data or was away counts as one until it is healed.
+- **A single writer.** Nothing stops a second one. That takes a lease or an
+  epoch that the stores check.
+- **Everything runs in one process.** The tests show that the protocol is
+  right, not that the failures are independent. For real replicas, the calls
+  to `ChunkStore` would go over a network.
+- If two recoveries are both interrupted in the middle of sealing, each
+  without a store that the other had, the lengths can differ with no majority.
+  The log then refuses to open (`Error::Conflict`) until more stores are back.
+- A copy that is too long is deleted, then copied again, because a chunk cannot
+  be truncated. If a recovery crashes between the two, that store has lost its
+  copy, and counts as a failure until the next recovery or `heal`.
+
+`random_failures` checks it with stores that come and go, writers that crash
+in the middle of an append, lost copies and trims: committed records are never
+lost, duplicated or reordered, and what a reader has seen never changes.
+
+## 8. Numbers
 
 From `nix run .#logstore`, on a file-backed pool in a small cloud VM. Take the
 ratios, not the values: two runs differ by about a third.
@@ -205,13 +257,18 @@ incompressible data, 128 KiB blocks and a `sync` after each append:
 A smaller `block_size` (32 KiB at least) moves the gain to smaller appends, and
 costs more metadata.
 
-## 8. Limits, and where to go next
+Three stores on three pools of the same disk, a record committed once two have
+it, 4 KiB appends: p50 0.67 ms and p99 1.8 ms. With one store away: 0.57 ms and
+1.1 ms. The log waits for every store in use, not only for the two fastest.
+
+## 9. Limits, and where to go next
 
 - `zfs-dmu` copies the data of an append under a lock of the whole objset
   (`Objset::buf_lock`), so appends to different chunks only overlap outside
   of that copy.
 - `open` reads the metadata of every chunk, one object at a time.
 - `sync=disabled` on the dataset turns `sync` into a no-op.
-- Next, roughly by value: a stream layer (a named, durable sequence of chunks, which the
-  example keeps in memory only); a power-loss test that drops unflushed
+- Next, roughly by value: an epoch to keep a second writer out; appends to a
+  `ReplicatedLog` that share the log writes, as those of one store do; several
+  named logs in the same stores; a power-loss test that drops unflushed
   writes under the vdev.

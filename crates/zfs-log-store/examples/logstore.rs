@@ -9,7 +9,9 @@
 //!    appended;
 //! 5. a crash: a child process is killed after a sync, before its
 //!    transaction group reached the disk. Opening the store finds the
-//!    records again.
+//!    records again;
+//! 6. three copies: a log on three pools goes on when one of them is away,
+//!    and heals it when it is back.
 //!
 //! ```text
 //! zfs-dmu-logstore
@@ -21,7 +23,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use zfs_dmu::Pool;
-use zfs_log_store::{ChunkId, ChunkStore, Error, Options, Result};
+use zfs_log_store::{ChunkId, ChunkStore, Error, Options, ReplicatedLog, Result};
 
 /// The layer above a chunk store, reduced to the minimum: a queue of chunks.
 struct Log<'s, 'pool> {
@@ -238,6 +240,63 @@ fn crash(dir: &Path) -> Result<()> {
     Ok(pool.destroy()?)
 }
 
+fn replication(dir: &Path) -> Result<()> {
+    println!("== 6. three copies, two needed to commit");
+    let mut pools = Vec::new();
+    for i in 0..3 {
+        let vdev = Pool::create_file_vdev(dir.join(format!("replica{i}")), 512 << 20)?;
+        pools.push(Pool::create(&format!("logstore-replica{i}"), &[vdev])?);
+    }
+    let options = Options {
+        chunk_capacity: 4 << 20,
+        ..Options::default()
+    };
+    let mut stores = Vec::new();
+    for pool in &pools {
+        stores.push(ChunkStore::create(pool, "store", options)?);
+    }
+    let mut log = ReplicatedLog::open(stores.iter().collect(), 2)?;
+    let run = |log: &mut ReplicatedLog, what: &str| -> Result<()> {
+        let mut t = Vec::new();
+        for _ in 0..1500 {
+            let start = Instant::now();
+            log.append(&[0x5a; 4096])?;
+            t.push(start.elapsed());
+        }
+        t.sort();
+        let (p50, p99) = (t[t.len() / 2], t[t.len() * 99 / 100]);
+        println!("  {what:<22} p50 {p50:>9.1?}  p99 {p99:>9.1?}");
+        Ok(())
+    };
+    run(&mut log, "4 KiB, 3 stores:")?;
+    log.set_up(1, false);
+    run(&mut log, "4 KiB, store 1 away:")?;
+    log.set_up(1, true);
+    let start = Instant::now();
+    let report = log.heal()?;
+    println!(
+        "  store 1 is back: {} chunks copied in {:.1?}",
+        report.copied_chunks,
+        start.elapsed()
+    );
+    let mut blocks = 0;
+    for id in stores[0].chunks() {
+        let sums = stores[0].block_sums(id)?;
+        blocks += sums.blocks();
+        for s in &stores[1..] {
+            assert_eq!(sums.diff(&s.block_sums(id)?)?, []);
+        }
+    }
+    println!("  the {blocks} blocks have the same checksums in the 3 pools");
+    assert_eq!(log.entries().filter(|e| e.is_ok()).count(), 3000);
+    drop(log);
+    drop(stores);
+    for pool in pools {
+        pool.destroy()?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--crash-child" {
@@ -251,5 +310,7 @@ fn main() -> Result<()> {
     group_commit(&pool)?;
     amplification(&pool)?;
     pool.destroy()?;
-    crash(dir.path())
+    crash(dir.path())?;
+    println!();
+    replication(dir.path())
 }

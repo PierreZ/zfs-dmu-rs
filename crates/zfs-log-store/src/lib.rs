@@ -1,7 +1,7 @@
 //! An append-only chunk store on the ZFS DMU.
 //!
 //! This is the storage engine at the bottom of a log system. It knows nothing
-//! about files, replicas or streams. It stores *chunks*, which are created,
+//! about files or streams. It stores *chunks*, which are created,
 //! appended to, sealed, read at random and deleted as a whole.
 //!
 //! See `docs/log-store.md` in the repository for the design.
@@ -42,11 +42,13 @@
 
 mod error;
 mod frame;
+mod replica;
 mod store;
 mod sums;
 
 pub use error::{Error, Result};
 pub use frame::HEADER_LEN;
+pub use replica::{Entries, HealReport, Position, ReplicatedLog};
 pub use store::{ChunkInfo, ChunkStore, Options, Records, Recovery, MAX_APPEND, MAX_CREATE};
 pub use sums::BlockSums;
 
