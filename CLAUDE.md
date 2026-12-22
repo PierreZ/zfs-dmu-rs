@@ -32,8 +32,12 @@ tracked files.
   `blocks.rs`, `bclone.rs`, `crypto.rs`, `sa.rs`, `datasets.rs`, `props.rs`, `health.rs`, `vdevs.rs`, `raidz.rs`, `trim.rs`, `removal.rs`, `checkpoint.rs`, `tunables.rs`, `send.rs`, `zil.rs`, `ranges.rs`, `types.rs`),
   with tests in `tests/dmu.rs` and examples in `examples/`.
 - `crates/zfs-log-store`: an append-only chunk store on the public API of
-  `zfs-dmu` only (`forbid(unsafe_code)`). Design in `docs/log-store.md`. Two rules recovery depends on: chunks are synced
+  `zfs-dmu` only (`forbid(unsafe_code)`). Design in
+  `docs/log-store.md`. Two rules recovery depends on: chunks are synced
   before their first append, and every append goes through `write_logged`.
+  `ReplicatedLog` (`replica.rs`) relies on copies being prefixes of each
+  other: only add to them with `append_raw`, at their exact end. Reproduce a
+  failure of `random_failures` with `ZFS_LOG_STORE_SEED=<seed>`.
 - `docs/dmu.md`: the DMU explanation. Keep its mapping table (section 12) and
   example links in sync with the API.
 

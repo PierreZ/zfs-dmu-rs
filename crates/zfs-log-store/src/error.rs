@@ -25,6 +25,18 @@ pub enum Error {
     /// The range starts and ends at record boundaries. See
     /// [`ChunkStore::repair`](crate::ChunkStore::repair).
     Damaged(ChunkId, Range<u64>),
+    /// The chunk ends at this offset, not where the append was meant to go.
+    WrongOffset(ChunkId, u64),
+    /// Not enough replicas to go on: `have` of the `need` copies.
+    NotEnoughCopies {
+        /// Replicas that did it.
+        have: usize,
+        /// Replicas it takes.
+        need: usize,
+    },
+    /// Replicas sealed this chunk at different lengths, and there is no
+    /// majority: more replicas are needed to tell which one is right.
+    Conflict(ChunkId),
     /// An argument is out of range.
     Invalid(&'static str),
     /// The objset is not a chunk store, or its metadata makes no sense.
@@ -42,6 +54,11 @@ impl fmt::Display for Error {
             Error::Damaged(c, r) => {
                 write!(f, "bytes {} to {} of chunk {c} are damaged", r.start, r.end)
             }
+            Error::WrongOffset(c, len) => write!(f, "chunk {c} ends at offset {len}"),
+            Error::NotEnoughCopies { have, need } => {
+                write!(f, "{have} replicas out of the {need} needed")
+            }
+            Error::Conflict(c) => write!(f, "replicas disagree on where chunk {c} ends"),
             Error::Invalid(what) => write!(f, "invalid argument: {what}"),
             Error::Format(what) => write!(f, "not a valid chunk store: {what}"),
         }

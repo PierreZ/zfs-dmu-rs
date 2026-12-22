@@ -70,7 +70,7 @@ with `nix run .#<name>`, or `cargo run --example <name>` in `nix develop`.
 | [`trim`](crates/zfs-dmu/examples/trim.rs) | TRIM punching holes in a sparse-file vdev, initialization filling it |
 | [`removal`](crates/zfs-dmu/examples/removal.rs) | Removing a disk: data copied off, old block pointers read through an indirect mapping |
 | [`classes`](crates/zfs-dmu/examples/classes.rs) | Allocation classes: metadata and small blocks on a special vdev, synchronous writes on a log vdev, `sync=disabled` |
-| [`logstore`](crates/zfs-log-store/examples/logstore.rs) | An append-only log store: rolling and trimming chunks, durable append latency, crash recovery ([design](docs/log-store.md)) |
+| [`logstore`](crates/zfs-log-store/examples/logstore.rs) | An append-only log store: rolling and trimming chunks, durable append latency, crash recovery, a log replicated on three pools ([design](docs/log-store.md)) |
 | [`bench`](crates/zfs-dmu/examples/bench.rs) | Rough throughput: sequential and random writes, ARC and cold reads, empty transactions (`nix run .#bench -- 1024`) |
 
 ## The API in one screen

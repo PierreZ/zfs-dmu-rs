@@ -21,6 +21,8 @@ const KEY_FORMAT: &str = "log-store-format";
 const KEY_CHUNKS: &str = "chunks";
 const KEY_TRASH: &str = "trash";
 const KEY_NEXT_ID: &str = "next-chunk";
+/// Absent until the first trim.
+const KEY_FIRST: &str = "first-chunk";
 const KEY_CAPACITY: &str = "chunk-capacity";
 const KEY_BLOCK_SIZE: &str = "block-size";
 
@@ -220,6 +222,7 @@ pub struct ChunkStore<'pool> {
     chunks: RwLock<ChunkMap>,
     /// Id of the next chunk; held while creating chunks.
     next_id: Mutex<u64>,
+    first_id: AtomicU64,
     recovery: Recovery,
 }
 
@@ -297,12 +300,17 @@ impl<'pool> ChunkStore<'pool> {
         };
         let (chunks_zap, trash_zap) = (root(KEY_CHUNKS)?, root(KEY_TRASH)?);
         let next_id = Mutex::new(root(KEY_NEXT_ID)?);
+        let first_id = match os.zap_lookup_u64(ROOT_ZAP, KEY_FIRST) {
+            Err(e) if e.is_not_found() => 0,
+            r => r?,
+        };
         let mut store = ChunkStore {
             options,
             chunks_zap,
             trash_zap,
             chunks: RwLock::default(),
             next_id,
+            first_id: AtomicU64::new(first_id),
             recovery: Recovery {
                 replayed_log_records: os.replayed_records(),
                 skipped_log_records: os.skipped_records(),
@@ -334,6 +342,11 @@ impl<'pool> ChunkStore<'pool> {
         }
         *self.chunks.get_mut().unwrap() = chunks;
         self.recovery = done;
+        // A trim that was interrupted after it was recorded.
+        let first = self.first_chunk();
+        if !self.os.is_readonly() && first.0 != 0 {
+            self.trim(first)?;
+        }
         Ok(())
     }
 
@@ -527,7 +540,7 @@ impl<'pool> ChunkStore<'pool> {
     /// The chunks must exist on disk before the first append: the intent log
     /// replays writes, not object creations.
     pub fn create_chunks(&self, n: usize) -> Result<Vec<ChunkId>> {
-        self.create_at(None, n)
+        self.create_at(None, n, false)
     }
 
     /// Like [`ChunkStore::create_chunks`], with consecutive ids starting at
@@ -535,7 +548,15 @@ impl<'pool> ChunkStore<'pool> {
     /// are identical byte for byte. Ids are never reused, so `first` must be
     /// greater than the id of any chunk ever created in this store.
     pub fn create_chunks_from(&self, first: ChunkId, n: usize) -> Result<Vec<ChunkId>> {
-        self.create_at(Some(first), n)
+        self.create_at(Some(first), n, false)
+    }
+
+    /// Create an empty chunk with an id that this store does not have, but
+    /// may have had. For a replica that lost its copy, or has a bad one and
+    /// deleted it: the chunk must then get the same records as its other
+    /// copies. The id must not be below [`ChunkStore::first_chunk`].
+    pub fn recreate_chunk(&self, id: ChunkId) -> Result<()> {
+        self.create_at(Some(id), 1, true).map(|_| ())
     }
 
     /// The id that the next chunk gets by default.
@@ -543,13 +564,52 @@ impl<'pool> ChunkStore<'pool> {
         ChunkId(*lock(&self.next_id))
     }
 
-    fn create_at(&self, first: Option<ChunkId>, n: usize) -> Result<Vec<ChunkId>> {
+    /// The oldest chunk that this store can have, set by
+    /// [`ChunkStore::trim`]. Zero if it was never trimmed.
+    pub fn first_chunk(&self) -> ChunkId {
+        ChunkId(self.first_id.load(Ordering::Acquire))
+    }
+
+    /// Delete every chunk whose id is below `first`, for good: the store
+    /// remembers, so that none of them can come back from a crash or from a
+    /// replica that was away. Durable on return.
+    pub fn trim(&self, first: ChunkId) -> Result<()> {
+        let mut next_id = lock(&self.next_id);
+        if first > self.first_chunk() {
+            let next = (*next_id).max(first.0);
+            let mut tx = self.os.tx();
+            tx.hold_zap(ROOT_ZAP, true, Some(KEY_FIRST)).hold_zap(
+                ROOT_ZAP,
+                true,
+                Some(KEY_NEXT_ID),
+            );
+            let mut tx = tx.assign()?;
+            tx.zap_update_u64(ROOT_ZAP, KEY_FIRST, first.0)?;
+            tx.zap_update_u64(ROOT_ZAP, KEY_NEXT_ID, next)?;
+            tx.commit_sync();
+            *next_id = next;
+            self.first_id.store(first.0, Ordering::Release);
+        }
+        drop(next_id);
+        for id in self.chunks().into_iter().take_while(|&id| id < first) {
+            match self.delete(id) {
+                Ok(()) | Err(Error::NoChunk(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn create_at(&self, first: Option<ChunkId>, n: usize, reuse: bool) -> Result<Vec<ChunkId>> {
         if !(1..=MAX_CREATE).contains(&n) {
             return Err(Error::Invalid("number of chunks to create"));
         }
         let mut next_id = lock(&self.next_id);
         let first = first.map_or(*next_id, |c| c.0);
-        if first < *next_id || first > u64::MAX - n as u64 {
+        let used = first < *next_id;
+        let allowed =
+            reuse && ChunkId(first) >= self.first_chunk() && self.chunk(ChunkId(first)).is_err();
+        if (used && !allowed) || first > u64::MAX - n as u64 {
             return Err(Error::Invalid("chunk ids are never reused"));
         }
         let mut tx = self.os.tx();
@@ -560,7 +620,7 @@ impl<'pool> ChunkStore<'pool> {
         }
         let mut tx = tx.assign()?;
         // From here the ids are used, whatever happens.
-        *next_id = first + n as u64;
+        *next_id = (*next_id).max(first + n as u64);
         tx.zap_update_u64(ROOT_ZAP, KEY_NEXT_ID, *next_id)?;
         let data_type = if self.os.is_encrypted() {
             ObjectType::UINT8_ENC_DATA
@@ -598,46 +658,64 @@ impl<'pool> ChunkStore<'pool> {
     /// their offsets. After a crash before [`ChunkStore::sync`], any number
     /// of the first records may be there without the others.
     pub fn append_batch(&self, id: ChunkId, records: &[&[u8]]) -> Result<Vec<u64>> {
-        let mut size = 0usize;
-        for r in records {
-            size = size.saturating_add(r.len()).saturating_add(HEADER_LEN);
-        }
-        if records.is_empty() || size > MAX_APPEND {
-            return Err(Error::Invalid("size of the append"));
-        }
+        let size = check_append(records)?;
         let chunk = self.chunk(id)?;
         let _alive = chunk.alive()?;
         let _writer = lock(&chunk.writer);
+        let start = chunk.len.load(Ordering::Acquire);
+        let mut data = Vec::with_capacity(size);
+        let offsets = encode_all(&mut data, id, start, records);
+        self.append_frames(&chunk, &data, records.len() as u64)?;
+        Ok(offsets)
+    }
+
+    /// Append the bytes that another copy of the chunk has at `offset`:
+    /// whole records, from [`ChunkStore::read_raw`]. This copy must end
+    /// exactly there, or this fails with [`Error::WrongOffset`]: a replica
+    /// cannot miss an append, nor get one twice.
+    pub fn append_raw(&self, id: ChunkId, offset: u64, raw: &[u8]) -> Result<()> {
+        if raw.is_empty() || raw.len() > MAX_APPEND {
+            return Err(Error::Invalid("size of the append"));
+        }
+        let records = count_records(id, offset, raw)
+            .ok_or(Error::Invalid("not the records of this chunk and offset"))?;
+        let chunk = self.chunk(id)?;
+        let _alive = chunk.alive()?;
+        let _writer = lock(&chunk.writer);
+        let len = chunk.len.load(Ordering::Acquire);
+        if len != offset {
+            return Err(Error::WrongOffset(id, len));
+        }
+        self.append_frames(&chunk, raw, records)
+    }
+
+    /// Append encoded records. The caller holds the writer lock of the chunk.
+    fn append_frames(&self, chunk: &Chunk, data: &[u8], records: u64) -> Result<()> {
         let mut meta = chunk.meta();
+        let id = meta.id;
         if meta.sealed {
             return Err(Error::Sealed(id));
         }
         chunk.check_not_frozen()?;
         let start = meta.len;
-        if start + size as u64 > self.options.chunk_capacity {
+        let size = data.len() as u64;
+        if start + size > self.options.chunk_capacity {
             return Err(Error::ChunkFull(id));
         }
-        let mut data = Vec::with_capacity(size);
-        let mut offsets = Vec::with_capacity(records.len());
-        for r in records {
-            let offset = start + data.len() as u64;
-            encode(&mut data, id, offset, r);
-            offsets.push(offset);
-        }
-        meta.len += size as u64;
-        meta.records += records.len() as u64;
+        meta.len += size;
+        meta.records += records;
 
         let mut tx = self.os.tx();
-        tx.hold_write(chunk.object, start, size as u64)
+        tx.hold_write(chunk.object, start, size)
             .hold_bonus(chunk.object);
         let mut tx = tx.assign()?;
         // Every append is logged, so what the log replays has no gaps.
-        tx.write_logged(chunk.object, start, &data)?;
+        tx.write_logged(chunk.object, start, data)?;
         tx.write_bonus(chunk.object, &meta.encode())?;
         tx.commit();
         chunk.records.store(meta.records, Ordering::Release);
         chunk.len.store(meta.len, Ordering::Release);
-        Ok(offsets)
+        Ok(())
     }
 
     /// Make every record appended so far to a chunk durable, and return the
@@ -938,6 +1016,35 @@ impl<'pool> ChunkStore<'pool> {
         tx.commit();
         Ok(())
     }
+}
+
+/// Size of an append in bytes, headers included.
+pub(crate) fn check_append(records: &[&[u8]]) -> Result<usize> {
+    let mut size = 0usize;
+    for r in records {
+        size = size.saturating_add(r.len()).saturating_add(HEADER_LEN);
+    }
+    if records.is_empty() || size > MAX_APPEND {
+        return Err(Error::Invalid("size of the append"));
+    }
+    Ok(size)
+}
+
+/// Encode records at the end of `data`, which goes at `start` of a chunk, and
+/// return their offsets.
+pub(crate) fn encode_all(
+    data: &mut Vec<u8>,
+    id: ChunkId,
+    start: u64,
+    records: &[&[u8]],
+) -> Vec<u64> {
+    let mut offsets = Vec::with_capacity(records.len());
+    for r in records {
+        let offset = start + data.len() as u64;
+        encode(data, id, offset, r);
+        offsets.push(offset);
+    }
+    offsets
 }
 
 impl std::fmt::Debug for ChunkStore<'_> {
